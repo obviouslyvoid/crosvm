@@ -1208,6 +1208,10 @@ where
     {
         let shmem_region = AddressRange::from_start_and_size(ranges[0].addr, ranges[0].size)
             .expect("invalid shmem region");
+        if is_gpu {
+            std::env::set_var("CROSVM_GPU_BAR_GPA", ranges[0].addr.to_string());
+            std::env::set_var("CROSVM_GPU_BAR_SIZE", ranges[0].size.to_string());
+        }
         virtio_pci_device
             .device
             .set_shared_memory_region(shmem_region);

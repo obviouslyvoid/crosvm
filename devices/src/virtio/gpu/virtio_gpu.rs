@@ -2320,6 +2320,52 @@ impl VirtioGpu {
             });
         }
 
+        // Static PCI BAR pKVM path: the entire virtio-gpu PCI BAR is already backed by a
+        // single static memfd registered before KVM_RUN. Bind the resource directly to
+        // bar_hva + offset in virglrenderer without touching KVM memslots.
+        if std::env::var("CROSVM_PKVM_STATIC_BAR").as_deref() == Ok("1") {
+            if let (Ok(hva_s), Ok(size_s)) = (
+                std::env::var("CROSVM_GPU_BAR_HOST_VA"),
+                std::env::var("CROSVM_GPU_BAR_SIZE"),
+            ) {
+                if let (Ok(bar_hva), Ok(bar_size)) = (hva_s.parse::<u64>(), size_s.parse::<u64>()) {
+                    let resource = self
+                        .resources
+                        .get_mut(&resource_id)
+                        .ok_or(ErrInvalidResourceId)?;
+                    let res_size = resource.size;
+                    let end = offset.checked_add(res_size).ok_or(ErrUnspec)?;
+                    if bar_hva == 0 || end > bar_size {
+                        base::error!(
+                            "PKVM-STATIC-BAR: res={} offset={:#x} size={:#x} exceeds bar_size={:#x}",
+                            resource_id,
+                            offset,
+                            res_size,
+                            bar_size,
+                        );
+                        return Err(ErrUnspec);
+                    }
+                    let map_info = self.rutabaga.map_info(resource_id).map_err(|_| ErrUnspec)?;
+                    if let Err(e) =
+                        self.rutabaga
+                            .set_bar_mapping(resource_id, bar_hva + offset, res_size)
+                    {
+                        base::error!(
+                            "PKVM-STATIC-BAR: set_bar_mapping res={} failed: {:?}",
+                            resource_id,
+                            e,
+                        );
+                        return Err(ErrUnspec);
+                    }
+                    resource.shmem_offset = Some(offset);
+                    return Ok(OkMapInfo {
+                        map_info: map_info & RUTABAGA_MAP_CACHE_MASK,
+                        pool_offset: None,
+                    });
+                }
+            }
+        }
+
         // virtio-mmio currently has no shared-memory aperture. Reject unsupported host-visible
         // mappings before exporting/mapping the resource; pool mappings above need no mapper.
         if self.mapper.lock().is_none() {
@@ -2495,6 +2541,12 @@ impl VirtioGpu {
         // out of its own blessed RAM), so there is no host mapping to remove. The pool
         // sub-allocation is returned to the pool on the host side by gfxstream at vkFreeMemory.
         if resource.pool_offset.take().is_some() {
+            return Ok(OkNoData);
+        }
+
+        if std::env::var("CROSVM_PKVM_STATIC_BAR").as_deref() == Ok("1") {
+            self.rutabaga.clear_bar_mapping(resource_id);
+            resource.shmem_offset = None;
             return Ok(OkNoData);
         }
 

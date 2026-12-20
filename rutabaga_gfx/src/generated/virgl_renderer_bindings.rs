@@ -439,6 +439,14 @@ extern "C" {
         out_map: *mut *mut ::std::os::raw::c_void,
         out_size: *mut u64,
     ) -> ::std::os::raw::c_int;
+    pub fn virgl_renderer_resource_set_bar_mapping(
+        res_handle: u32,
+        bar_ptr: *mut ::std::os::raw::c_void,
+        size: u64,
+    ) -> ::std::os::raw::c_int;
+    pub fn virgl_renderer_resource_clear_bar_mapping(
+        res_handle: u32,
+    ) -> ::std::os::raw::c_int;
     pub fn virgl_renderer_resource_set_guest_blob_fd(
         ctx_id: u32,
         blob_id: u64,

@@ -1107,6 +1107,53 @@ impl Rutabaga {
         self.resources.get(&resource_id).and_then(|r| r.pool_offset)
     }
 
+    /// Static PCI BAR pKVM path: bind a blob resource directly to its host VA inside
+    /// crosvm's pre-registered static PCI BAR memfd (no dynamic KVM memslots).
+    pub fn set_bar_mapping(
+        &self,
+        resource_id: u32,
+        bar_hva: u64,
+        size: u64,
+    ) -> RutabagaResult<()> {
+        #[cfg(feature = "virgl_renderer")]
+        {
+            // SAFETY: bar_hva..bar_hva+size belongs to the VM-lifetime static PCI BAR mapping.
+            let ret = unsafe {
+                crate::generated::virgl_renderer_bindings::virgl_renderer_resource_set_bar_mapping(
+                    resource_id,
+                    bar_hva as *mut std::os::raw::c_void,
+                    size,
+                )
+            };
+            if ret == 0 {
+                return Ok(());
+            }
+            return Err(RutabagaError::ComponentError(ret));
+        }
+        #[cfg(not(feature = "virgl_renderer"))]
+        {
+            let _ = (resource_id, bar_hva, size);
+            Err(RutabagaError::Unsupported)
+        }
+    }
+
+    /// Static PCI BAR pKVM path: clear a resource's BAR mapping on RESOURCE_UNMAP_BLOB.
+    pub fn clear_bar_mapping(&self, resource_id: u32) {
+        #[cfg(feature = "virgl_renderer")]
+        {
+            // SAFETY: notifies virglrenderer to drop references to the static BAR slice.
+            unsafe {
+                crate::generated::virgl_renderer_bindings::virgl_renderer_resource_clear_bar_mapping(
+                    resource_id,
+                );
+            }
+        }
+        #[cfg(not(feature = "virgl_renderer"))]
+        {
+            let _ = resource_id;
+        }
+    }
+
     /// Returns the `vulkan_info` of the blob resource, which consists of the physical device
     /// index and memory index associated with the resource.
     pub fn vulkan_info(&self, resource_id: u32) -> RutabagaResult<VulkanInfo> {

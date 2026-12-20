@@ -1542,6 +1542,68 @@ impl arch::LinuxArch for AArch64 {
             )
             .map_err(Error::CreatePciRoot)?;
 
+        // Static PCI BAR pKVM path (Exynos / Xclipse): register a single page-backed
+        // memfd covering the virtio-gpu PCI BAR ONCE before KVM_RUN so untouched Linux
+        // virtio_gpu kernels can map Venus rings and HOST_VISIBLE blobs without dynamic
+        // KVM memslots (-EPERM on unmap) or VM_PFNMAP (-EFAULT on guest access).
+        if std::env::var("CROSVM_PKVM_STATIC_BAR").as_deref() == Ok("1") {
+            if let (Ok(gpa_s), Ok(size_s)) = (
+                std::env::var("CROSVM_GPU_BAR_GPA"),
+                std::env::var("CROSVM_GPU_BAR_SIZE"),
+            ) {
+                if let (Ok(bar_gpa), Ok(bar_size)) = (gpa_s.parse::<u64>(), size_s.parse::<u64>()) {
+                    if bar_size > 0 {
+                        match base::SharedMemory::new("virtio-gpu-static-bar", bar_size)
+                            .and_then(|shm| {
+                                base::MemoryMappingBuilder::new(bar_size as usize)
+                                    .from_shared_memory(&shm)
+                                    .build()
+                                    .map_err(|_| base::Error::new(libc::ENOMEM))
+                            }) {
+                            Ok(mapping) => {
+                                let bar_hva = base::MappedRegion::as_ptr(&mapping) as u64;
+                                match vm.add_memory_region(
+                                    GuestAddress(bar_gpa),
+                                    Box::new(mapping),
+                                    false,
+                                    false,
+                                    MemCacheType::CacheCoherent,
+                                ) {
+                                    Ok(_slot) => {
+                                        std::env::set_var(
+                                            "CROSVM_GPU_BAR_HOST_VA",
+                                            bar_hva.to_string(),
+                                        );
+                                        base::warn!(
+                                            "PKVM-STATIC-BAR: mapped virtio-gpu PCI BAR gpa={:#x} size={:#x} hva={:#x}",
+                                            bar_gpa,
+                                            bar_size,
+                                            bar_hva,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        base::error!(
+                                            "PKVM-STATIC-BAR: add_memory_region failed gpa={:#x} size={:#x}: {:?}",
+                                            bar_gpa,
+                                            bar_size,
+                                            e,
+                                        );
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                base::error!(
+                                    "PKVM-STATIC-BAR: SharedMemory/mmap failed size={:#x}: {:?}",
+                                    bar_size,
+                                    e,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let pci_root = Arc::new(Mutex::new(pci));
         let pci_bus = Arc::new(Mutex::new(PciConfigMmio::new(pci_root.clone(), 12)));
         let (platform_devices, others): (Vec<_>, Vec<_>) = others
