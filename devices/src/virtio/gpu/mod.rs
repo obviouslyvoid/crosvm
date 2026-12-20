@@ -2729,9 +2729,9 @@ impl VirtioDevice for Gpu {
                 virtio_gpu_features |= 1 << VIRTIO_GPU_F_CREATE_GUEST_HANDLE;
             }
 
-            // New experimental/unstable feature, not upstreamed.
-            // Safe to enable because guest must explicitly opt-in.
-            virtio_gpu_features |= 1 << VIRTIO_GPU_F_FENCE_PASSING;
+            // Do not advertise non-upstreamed VIRTIO_GPU_F_FENCE_PASSING (bit 5):
+            // upstream Linux 7.2+ assigned bit 5 to VIRTIO_GPU_F_BLOB_ALIGNMENT and
+            // rejects RESOURCE_CREATE_BLOB with -EINVAL when config.blob_alignment is 0.
         }
 
         self.base_features | virtio_gpu_features
