@@ -414,7 +414,7 @@ impl VirtioPciDevice {
             ),
             DeviceType::Gpu => (
                 PciClassCode::DisplayController,
-                &PciDisplaySubclass::VgaCompatibleController as &dyn PciSubclass,
+                &PciDisplaySubclass::Other as &dyn PciSubclass,
             ),
             DeviceType::Input => (
                 PciClassCode::InputDevice,
@@ -996,6 +996,7 @@ impl PciDevice for VirtioPciDevice {
         // Inactive devices need only the transport reset; do not call a backend
         // reset implementation that may require an activated worker.
         if self.is_reset_requested() && (self.device_activated || driver_reset_write) {
+            let was_activated = self.device_activated;
             let reset_result = if self.device_activated {
                 self.device.reset()
             } else {
@@ -1005,6 +1006,12 @@ impl PciDevice for VirtioPciDevice {
                 error!("failed to reset {} device: {:#}", self.debug_label(), e);
             } else {
                 self.device_activated = false;
+                // After UEFI VirtioGpuDxe activates and then resets virtio-gpu at
+                // ExitBootServices(), switch PCI subclass from Other (0x80) to VGA (0x00)
+                // so Linux virtio_gpu_pci_quirk evicts simpledrm while TianoCore/GRUB still work.
+                if was_activated && self.device.device_type() == DeviceType::Gpu {
+                    self.config_regs.set_display_vga_subclass();
+                }
                 // reset queues
                 self.queues.iter_mut().for_each(QueueConfig::reset);
                 // select queue 0 by default

@@ -580,6 +580,15 @@ impl PciConfiguration {
         None
     }
 
+    /// Changes a DisplayController PCI device's subclass to VgaCompatibleController (0x00).
+    /// Used on virtio-gpu after UEFI ExitBootServices resets the device so EDK2 VirtioGpuDxe
+    /// binds with subclass Other (0x80) during TianoCore/GRUB, while Linux virtio_gpu_pci_quirk
+    /// sees PCI_CLASS_DISPLAY_VGA (0x0300) and evicts simpledrm automatically.
+    pub fn set_display_vga_subclass(&mut self) {
+        let val = self.registers[CLASS_REG] & !(0xff << 16);
+        self.do_write(CLASS_REG, val);
+    }
+
     /// Writes a 32bit dword to `offset`. `offset` must be 32bit aligned.
     fn write_dword(&mut self, offset: usize, value: u32) {
         if offset % 4 != 0 {
