@@ -2257,8 +2257,8 @@ impl DisplayT for DisplayKms {
         matches!(self.backend, KmsBackend::Exynos(_))
     }
     fn poll_exynos_blank(&mut self) {
-        if let KmsBackend::Exynos(ref mut exy) = self.backend {
-            exy.poll_blank();
+        if let KmsBackend::Exynos(ref exy) = self.backend {
+            exy.borrow_mut().poll_blank();
         }
     }
     fn create_surface(
