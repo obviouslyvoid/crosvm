@@ -231,15 +231,117 @@ enum DisplayImportState {
     CpuFallback { retry_in: u32 },
 }
 
+/// Clean and invalidate CPU data cache over (base, len) ranges so Exynos DPU (non-IO-coherent)
+/// sees guest writes to scanout pages before flipping an isolated exynos-drm udmabuf.
+fn clean_invalidate_dcache_ranges(ranges: &[(usize, usize)]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        static NO_CIVAC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *NO_CIVAC.get_or_init(|| std::env::var_os("GPU_NO_CIVAC").is_some()) {
+            return;
+        }
+        let line = 64usize;
+        for &(base, len) in ranges {
+            let mut p = base & !(line - 1);
+            let end = base + len;
+            while p < end {
+                // SAFETY: cache maintenance by VA on memory this process maps.
+                unsafe { std::arch::asm!("dc civac, {0}", in(reg) p) };
+                p += line;
+            }
+        }
+        // SAFETY: single barrier after all ranges.
+        unsafe { std::arch::asm!("dsb sy") };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = ranges;
+}
+
+const UDMABUF_RETRY_PRESENTS: u32 = 120;
+const UDMABUF_RETRY_MAX_PRESENTS: u32 = 120 * 32;
+
+/// Creates the display-only (exynos-drm `/dev/dri/card1`, NEVER sgpu) scanout udmabuf over a 2D
+/// resource's guest backing pages. Returns false only when creation was attempted and failed.
+fn create_scanout_udmabuf(
+    driver: &UdmabufDriver,
+    mem: &GuestMemory,
+    resource: &mut VirtioGpuResource,
+    vecs: &[(GuestAddress, usize)],
+    quiet: bool,
+) -> bool {
+    if !resource.is_2d || resource.width < 320 || resource.height < 320 || vecs.is_empty() {
+        return true;
+    }
+    let mut total_bytes: u64 = 0;
+    let mut aligned_vecs: Vec<(GuestAddress, usize)> = Vec::with_capacity(vecs.len());
+    for (i, &(addr, len)) in vecs.iter().enumerate() {
+        if len == 0 || (addr.offset() & 0xfff) != 0 {
+            return true;
+        }
+        let aligned_len = if (len & 0xfff) == 0 {
+            len
+        } else if i + 1 == vecs.len() {
+            (len + 0xfff) & !0xfff
+        } else {
+            return true;
+        };
+        total_bytes = total_bytes.saturating_add(aligned_len as u64);
+        if let Some(last) = aligned_vecs.last_mut() {
+            if last.0.offset().checked_add(last.1 as u64) == Some(addr.offset()) {
+                last.1 += aligned_len;
+                continue;
+            }
+        }
+        aligned_vecs.push((addr, aligned_len));
+    }
+    if total_bytes < (resource.width as u64) * (resource.height as u64) * 4 {
+        return true;
+    }
+    match driver.create_udmabuf(mem, &aligned_vecs[..]) {
+        Ok(dmabuf) => {
+            info!(
+                "scanout-udmabuf created res={} ({}x{}, {}->{} runs, {} bytes)",
+                resource.resource_id,
+                resource.width,
+                resource.height,
+                vecs.len(),
+                aligned_vecs.len(),
+                total_bytes,
+            );
+            resource.scanout_udmabuf = Some(dmabuf);
+            resource.scanout_backing_bytes = total_bytes;
+            true
+        }
+        Err(e) => {
+            if !quiet {
+                warn!(
+                    "scanout-udmabuf create FAILED res={} ({}x{}, {}->{} runs, {} bytes): {:?}",
+                    resource.resource_id,
+                    resource.width,
+                    resource.height,
+                    vecs.len(),
+                    aligned_vecs.len(),
+                    total_bytes,
+                    e
+                );
+            }
+            false
+        }
+    }
+}
+
 struct VirtioGpuResource {
     resource_id: u32,
     width: u32,
     height: u32,
+    format: u32,
+    is_2d: bool,
     size: u64,
     shmem_offset: Option<u64>,
     scanout_data: Option<VirtioScanoutBlobData>,
     display_import_state: DisplayImportState,
     rutabaga_external_mapping: bool,
+    host_backing: Vec<(usize, usize)>,
     // DroidVM gfxstream pre-alloc: this host-visible blob lives in the boot-blessed GpuPool at
     // this byte offset. Its map was reported to the guest as a pool GPA (no runtime SHARE), so
     // unmap must NOT try to remove a (nonexistent) host mapping.
@@ -271,6 +373,13 @@ struct VirtioGpuResource {
     // handle"), so without this the frame falls to a per-frame CPU copy via pool_scanout_iovecs.
     // Only retained for blobs large enough to be a scanout (POOL_SCANOUT_DMABUF_MIN_SIZE).
     pool_scanout_dmabuf: Option<SafeDescriptor>,
+
+    // Display-only udmabuf over a 2D scanout resource's guest backing pages (Exynos KMS /dev/dri/card1
+    // only). NEVER created for SurfaceFlinger/NativeDisplay and NEVER passed to virglrenderer/sgpu.
+    scanout_udmabuf: Option<SafeDescriptor>,
+    scanout_backing_bytes: u64,
+    udmabuf_retry_in: u32,
+    udmabuf_retry_step: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -292,17 +401,24 @@ impl VirtioGpuResource {
             resource_id,
             width,
             height,
+            format: 0,
+            is_2d: false,
             size,
             shmem_offset: None,
             scanout_data: None,
             display_import_state: DisplayImportState::Unknown,
             rutabaga_external_mapping: false,
+            host_backing: Vec::new(),
             pool_offset: None,
             backing_iovecs: None,
             pool_refs: None,
             pool_scanout_iovecs: None,
             scanout_blob_map: None,
             pool_scanout_dmabuf: None,
+            scanout_udmabuf: None,
+            scanout_backing_bytes: 0,
+            udmabuf_retry_in: 0,
+            udmabuf_retry_step: 0,
         }
     }
 
@@ -659,10 +775,18 @@ impl VirtioGpuScanout {
         {
             strace!("flush.import.begin res={}", resource.resource_id);
             let imported = VirtioGpuScanout::import_resource_to_display(
-                display, surface_id, resource, rutabaga,
+                display,
+                surface_id,
+                self.width,
+                self.height,
+                resource,
+                rutabaga,
             );
             strace!("flush.import.end imported={:?}", imported);
             if let Some(import_id) = imported {
+                if resource.scanout_udmabuf.is_some() {
+                    clean_invalidate_dcache_ranges(&resource.host_backing);
+                }
                 strace!("flush.flip_to.begin import={}", import_id);
                 // Bind the flip result to a `let` so the `RefMut` is dropped at the end of this
                 // statement. Holding it as a `match` scrutinee keeps the borrow alive across the
@@ -1013,6 +1137,8 @@ impl VirtioGpuScanout {
     fn import_resource_to_display(
         display: &Rc<RefCell<GpuDisplay>>,
         surface_id: u32,
+        scanout_width: u32,
+        scanout_height: u32,
         resource: &mut VirtioGpuResource,
         rutabaga: &mut Rutabaga,
     ) -> Option<u32> {
@@ -1051,7 +1177,14 @@ impl VirtioGpuScanout {
         // instead of paying an export + query + refused import per frame on top of the copy, but
         // only for DISPLAY_IMPORT_RETRY_PRESENTS presents: the refusal may have been the display's
         // (no window yet), not the resource's.
-        let imported = Self::try_import_resource_to_display(display, surface_id, resource, rutabaga);
+        let imported = Self::try_import_resource_to_display(
+            display,
+            surface_id,
+            scanout_width,
+            scanout_height,
+            resource,
+            rutabaga,
+        );
         if imported.is_none() {
             resource.display_import_state = fallback;
         }
@@ -1061,9 +1194,77 @@ impl VirtioGpuScanout {
     fn try_import_resource_to_display(
         display: &Rc<RefCell<GpuDisplay>>,
         surface_id: u32,
+        scanout_width: u32,
+        scanout_height: u32,
         resource: &mut VirtioGpuResource,
         rutabaga: &mut Rutabaga,
     ) -> Option<u32> {
+        // Display-only 2D guest-backing udmabuf fast path (Exynos KMS /dev/dri/card1 ONLY, never sgpu).
+        if resource.scanout_udmabuf.is_some() {
+            let (width, height, stride, offset, fourcc) = match resource.scanout_data {
+                Some(data) => (
+                    data.width,
+                    data.height,
+                    data.strides[0],
+                    data.offsets[0],
+                    data.drm_format.into(),
+                ),
+                None => {
+                    let w = if scanout_width > 0 {
+                        scanout_width.min(resource.width)
+                    } else {
+                        resource.width
+                    };
+                    let h = if scanout_height > 0 {
+                        scanout_height.min(resource.height)
+                    } else {
+                        resource.height
+                    };
+                    let stride = resource.width.saturating_mul(4);
+                    // virtio-gpu format 67/68 = R8G8B8{A,X}8_UNORM -> XBGR8888; 1/2 = B8G8R8{A,X}8 -> XRGB8888.
+                    let fourcc = match resource.format {
+                        67 | 68 => DRM_FORMAT_XBGR8888,
+                        _ => DRM_FORMAT_XRGB8888,
+                    };
+                    (w, h, stride, 0, fourcc)
+                }
+            };
+            let import_result = {
+                let dmabuf = resource.scanout_udmabuf.as_ref().unwrap();
+                display.borrow_mut().import_resource(
+                    surface_id,
+                    DisplayExternalResourceImport::Dmabuf {
+                        descriptor: dmabuf,
+                        offset,
+                        stride,
+                        modifiers: DRM_FORMAT_MOD_LINEAR,
+                        linear_layout_verified: true,
+                        width,
+                        height,
+                        fourcc,
+                    },
+                )
+            };
+            match import_result {
+                Ok(import_id) => {
+                    info!(
+                        "scanout-udmabuf zero-copy import engaged: res={} {}x{} stride={} fourcc={:#x} backing={}",
+                        resource.resource_id, width, height, stride, fourcc, resource.scanout_backing_bytes,
+                    );
+                    resource.display_import_state = DisplayImportState::Imported {
+                        import_id,
+                        surface_id,
+                    };
+                    return Some(import_id);
+                }
+                Err(e) => {
+                    warn!(
+                        "scanout-udmabuf import refused res={} {}x{} stride={} fourcc={:#x}: {:#}",
+                        resource.resource_id, width, height, stride, fourcc, e
+                    );
+                }
+            }
+        }
         // Guest-pool scanout fast path: we already hold a linear udmabuf over exactly this blob's
         // pool bytes (duped in resource_create_blob). Import it directly. The rutabaga export below
         // cannot hand a guest-alloc blob's dmabuf back on the drm2kgsl/virgl route ("invalid
@@ -1272,6 +1473,9 @@ pub struct VirtioGpu {
     external_blob: bool,
     fixed_blob_mapping: bool,
     udmabuf_driver: Option<UdmabufDriver>,
+    // Display-only udmabuf driver for zero-copy 2D scanout into exynos-drm (/dev/dri/card1).
+    // Strictly gated on display.is_exynos_kms() and NEVER passed to virglrenderer/sgpu.
+    scanout_udmabuf_driver: Option<UdmabufDriver>,
     snapshot_scratch_directory: Option<PathBuf>,
     deferred_snapshot_load: Option<VirtioGpuSnapshot>,
     /// Completion fence of the most recent zero-copy flip (see `take_pending_flip_fence`).
@@ -1392,6 +1596,24 @@ impl VirtioGpu {
             );
         }
 
+        let mut display = display;
+        let scanout_udmabuf_driver =
+            if display.is_exynos_kms() && display.is_dmabuf_import_supported() {
+                let _ = std::fs::write("/sys/module/udmabuf/parameters/list_limit", "8192\n");
+                match UdmabufDriver::new() {
+                    Ok(d) => {
+                        info!("GPU: display-only scanout_udmabuf_driver initialized for Exynos KMS (never passed to sgpu)");
+                        Some(d)
+                    }
+                    Err(e) => {
+                        warn!("GPU: display-only scanout_udmabuf_driver unavailable: {}", e);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
         let scanouts = display_params
             .iter()
             .enumerate()
@@ -1415,6 +1637,7 @@ impl VirtioGpu {
             external_blob,
             fixed_blob_mapping,
             udmabuf_driver,
+            scanout_udmabuf_driver,
             deferred_snapshot_load: None,
             pending_flip_fence: None,
             snapshot_scratch_directory,
@@ -1684,6 +1907,42 @@ impl VirtioGpu {
         r
     }
 
+    /// Retries a previously failed Exynos KMS 2D scanout udmabuf creation with exponential backoff.
+    pub fn retry_scanout_udmabuf(&mut self, resource_id: u32, mem: &GuestMemory) {
+        let Some(driver) = self.scanout_udmabuf_driver.as_ref() else {
+            return;
+        };
+        let Some(resource) = self.resources.get_mut(&resource_id) else {
+            return;
+        };
+        if resource.udmabuf_retry_in == 0 || resource.scanout_udmabuf.is_some() {
+            return;
+        }
+        resource.udmabuf_retry_in -= 1;
+        if resource.udmabuf_retry_in > 0 {
+            return;
+        }
+        let Some(vecs) = resource.backing_iovecs.take() else {
+            return;
+        };
+        let ok = create_scanout_udmabuf(driver, mem, resource, &vecs[..], true);
+        resource.backing_iovecs = Some(vecs);
+        if ok && resource.scanout_udmabuf.is_some() {
+            info!(
+                "scanout-udmabuf retry succeeded res={} (after {}-present wait)",
+                resource_id, resource.udmabuf_retry_step
+            );
+            resource.udmabuf_retry_step = 0;
+            if matches!(resource.display_import_state, DisplayImportState::CpuFallback { .. }) {
+                resource.display_import_state = DisplayImportState::Unknown;
+            }
+        } else if !ok {
+            resource.udmabuf_retry_step =
+                (resource.udmabuf_retry_step * 2).min(UDMABUF_RETRY_MAX_PRESENTS);
+            resource.udmabuf_retry_in = resource.udmabuf_retry_step;
+        }
+    }
+
     /// If the resource is the scanout resource, flush it to the display.
     pub fn flush_resource(&mut self, resource_id: u32) -> VirtioGpuResult {
         if resource_id == 0 {
@@ -1748,6 +2007,14 @@ impl VirtioGpu {
     pub fn display_consumer_state(&self) -> (bool, u64) {
         let display = self.display.borrow();
         (display.has_consumer(), display.consumer_generation())
+    }
+
+    pub fn is_exynos_kms(&self) -> bool {
+        self.display.borrow().is_exynos_kms()
+    }
+
+    pub fn poll_exynos_blank(&self) {
+        self.display.borrow_mut().poll_exynos_blank();
     }
 
     /// Re-presents every active scanout's current resource onto a newly attached display consumer
@@ -1993,6 +2260,19 @@ impl VirtioGpu {
         self.rutabaga.poll_descriptor().map(to_safe_descriptor)
     }
 
+    /// Creates a 2D resource with the given properties and resource_id.
+    pub fn resource_create_2d(
+        &mut self,
+        resource_id: u32,
+        resource_create_3d: ResourceCreate3D,
+    ) -> VirtioGpuResult {
+        let res = self.resource_create_3d(resource_id, resource_create_3d)?;
+        if let Some(r) = self.resources.get_mut(&resource_id) {
+            r.is_2d = true;
+        }
+        Ok(res)
+    }
+
     /// Creates a 3D resource with the given properties and resource_id.
     pub fn resource_create_3d(
         &mut self,
@@ -2018,12 +2298,13 @@ impl VirtioGpu {
             return Err(error.into());
         }
 
-        let resource = VirtioGpuResource::new(
+        let mut resource = VirtioGpuResource::new(
             resource_id,
             resource_create_3d.width,
             resource_create_3d.height,
             0,
         );
+        resource.format = resource_create_3d.format;
 
         // Rely on rutabaga to check for duplicate resource ids.
         self.resources.insert(resource_id, resource);
@@ -2045,6 +2326,10 @@ impl VirtioGpu {
             .ok_or(ErrInvalidResourceId)?;
 
         let rutabaga_iovecs = sglist_to_rutabaga_iovecs(&vecs[..], mem).map_err(|_| ErrUnspec)?;
+        resource.host_backing = rutabaga_iovecs
+            .iter()
+            .map(|v| (v.base as usize, v.len))
+            .collect();
         let retry_iovecs = rutabaga_iovecs.clone();
         match self.rutabaga.attach_backing(resource_id, rutabaga_iovecs) {
             Ok(()) => {}
@@ -2062,6 +2347,16 @@ impl VirtioGpu {
             }
             Err(error) => return Err(error.into()),
         }
+        resource.scanout_udmabuf = None;
+        resource.scanout_backing_bytes = 0;
+        resource.udmabuf_retry_in = 0;
+        resource.udmabuf_retry_step = 0;
+        if let Some(ref driver) = self.scanout_udmabuf_driver {
+            if !create_scanout_udmabuf(driver, mem, resource, &vecs[..], false) {
+                resource.udmabuf_retry_step = UDMABUF_RETRY_PRESENTS;
+                resource.udmabuf_retry_in = UDMABUF_RETRY_PRESENTS;
+            }
+        }
         resource.backing_iovecs = Some(vecs);
         Ok(OkNoData)
     }
@@ -2074,8 +2369,15 @@ impl VirtioGpu {
             .ok_or(ErrInvalidResourceId)?;
 
         let had_backing = resource.backing_iovecs.is_some();
+        resource.transition_display_import(
+            &mut self.display.borrow_mut(),
+            DisplayImportState::Unknown,
+        );
+        resource.scanout_udmabuf = None;
+        resource.scanout_backing_bytes = 0;
         self.rutabaga.detach_backing(resource_id)?;
         resource.backing_iovecs = None;
+        resource.host_backing.clear();
         info!(
             "GPU detach_backing released id={} had_backing={}",
             resource_id, had_backing
@@ -2133,6 +2435,16 @@ impl VirtioGpu {
         resource_id: u32,
         transfer: Transfer3D,
     ) -> VirtioGpuResult {
+        if let Some(resource) = self.resources.get(&resource_id) {
+            if resource.scanout_udmabuf.is_some()
+                && matches!(
+                    resource.display_import_state,
+                    DisplayImportState::Imported { .. }
+                )
+            {
+                return Ok(OkNoData);
+            }
+        }
         self.rutabaga
             .transfer_write(ctx_id, resource_id, transfer)?;
         Ok(OkNoData)

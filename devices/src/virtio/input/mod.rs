@@ -716,6 +716,35 @@ where
     T: Read + Write + AsRawDescriptor + Send + 'static,
 {
     let mut config = VirtioInputConfig::from_evdev(&source)?;
+    let has_bit = |bm: &virtio_input_bitmap, bit: u16| -> bool {
+        let idx = (bit / 8) as usize;
+        idx < bm.bitmap.len() && (bm.bitmap[idx] & (1u8 << (bit % 8))) != 0
+    };
+    let is_direct_touch = has_bit(&config.properties, linux_input_sys::constants::INPUT_PROP_DIRECT)
+        && config
+            .supported_events
+            .get(&linux_input_sys::constants::EV_KEY)
+            .is_some_and(|bm| has_bit(bm, linux_input_sys::constants::BTN_TOUCH));
+    if is_direct_touch {
+        // Strip vendor/mouse/sleep key bits (e.g. Samsung sec_touchscreen 0x118/0x119)
+        // so Linux udev tags the device strictly as ID_INPUT_TOUCHSCREEN=1.
+        const TOUCH_KEYS: &[u16] = &[
+            linux_input_sys::constants::BTN_TOUCH,
+            linux_input_sys::constants::BTN_TOOL_FINGER,
+            linux_input_sys::constants::BTN_TOOL_DOUBLETAP,
+            linux_input_sys::constants::BTN_TOOL_TRIPLETAP,
+            linux_input_sys::constants::BTN_TOOL_QUADTAP,
+            linux_input_sys::constants::BTN_TOOL_QUINTTAP,
+        ];
+        if let Some(ev_key) = config.supported_events.get_mut(&linux_input_sys::constants::EV_KEY) {
+            let kept: Vec<u16> = TOUCH_KEYS.iter().copied().filter(|&k| has_bit(ev_key, k)).collect();
+            *ev_key = virtio_input_bitmap::from_bits(&kept);
+        }
+    }
+    // Do not EVIOCGRAB key-only hardware button devices (Vol+/Vol-/Power) so host
+    // emergency exit monitors (e.g. Vol+ + Vol- sentinel) continue receiving events.
+    let grab = config.supported_events.contains_key(&linux_input_sys::constants::EV_ABS)
+        || config.supported_events.contains_key(&linux_input_sys::constants::EV_REL);
     let mut scales = BTreeMap::new();
     for code in [ABS_X, ABS_Y, ABS_MT_POSITION_X, ABS_MT_POSITION_Y] {
         if let Some(info) = config.axis_info.get_mut(&code) {
@@ -749,7 +778,7 @@ where
     Ok(Input {
         worker_thread: None,
         config,
-        source: Some(EvdevEventSource::new(source, scales)),
+        source: Some(EvdevEventSource::new(source, scales, grab, is_direct_touch)),
         virtio_features,
     })
 }

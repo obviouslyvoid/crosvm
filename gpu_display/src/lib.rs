@@ -645,6 +645,15 @@ trait DisplayT: AsRawDescriptor {
         true
     }
 
+    /// True only when backed directly by Exynos DRM KMS (`/dev/dri/card1`), where isolated
+    /// display-only `udmabuf` zero-copy scanout is safe (never passed to `sgpu`).
+    fn is_exynos_kms(&self) -> bool {
+        false
+    }
+
+    /// Polls host-initiated screen blanking on the Exynos KMS path.
+    fn poll_exynos_blank(&mut self) {}
+
     /// Whether anything is currently positioned to see a frame pushed to this backend.
     ///
     /// A producer that has to build a frame before it can offer one -- the simplefb bridge copies
@@ -1270,6 +1279,15 @@ impl GpuDisplay {
         !self.dmabuf_import_capped
             && self.inner.is_dmabuf_import_supported()
             && self.mirror_is_dmabuf_import_supported()
+    }
+
+    pub fn is_exynos_kms(&self) -> bool {
+        self.inner.is_exynos_kms()
+    }
+
+    /// Polls host-initiated screen blanking on the Exynos KMS path.
+    pub fn poll_exynos_blank(&mut self) {
+        self.inner.poll_exynos_blank();
     }
 
     /// Whether anything is currently positioned to see a frame. See `DisplayT::has_consumer`.

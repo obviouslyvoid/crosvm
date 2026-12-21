@@ -2694,11 +2694,23 @@ pub fn run_config(cfg: Config) -> Result<ExitState> {
     };
     #[cfg(all(feature = "kms_display", target_os = "android"))]
     if let Some(kms) = &cfg.kms_display {
-        // Check master, native mode and all required properties before allocating guest RAM.
-        // The worker subsequently opens its own card; the selected sentinel owns restoration.
-        drop(gpu_display::GpuDisplay::open_kms(
-            &kms.card, kms.planes == crate::crosvm::config::KmsPlanes::Split,
-        ).context("KMS preflight")?);
+        if std::path::Path::new("/sys/module/sgpu").exists() {
+            // On Exynos DRM, opening + dropping a preflight KMS master calls RMFB/DROP_MASTER
+            // which triggers exynos_drm_platform_shutdown and tears down the panel before the GPU
+            // worker opens the card. Only verify the card node exists here.
+            if !kms.card.exists() {
+                return Err(anyhow!(
+                    "KMS preflight: card {} does not exist",
+                    kms.card.display()
+                ));
+            }
+        } else {
+            // Check master, native mode and all required properties before allocating guest RAM.
+            // The worker subsequently opens its own card; the selected sentinel owns restoration.
+            drop(gpu_display::GpuDisplay::open_kms(
+                &kms.card, kms.planes == crate::crosvm::config::KmsPlanes::Split,
+            ).context("KMS preflight")?);
+        }
     }
 
 

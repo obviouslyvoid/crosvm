@@ -56,12 +56,26 @@ fn display_lock_held(path: &Path) -> Result<bool> {
 
 /// The launcher's sentinel alone owns Android restoration in external mode.
 pub(crate) fn preflight_external() -> Result<()> {
-    for name in [SF, COMPOSER] {
-        ensure!(
-            property(&format!("init.svc.{name}"))? == "stopped",
-            "KMS external takeover requires Android service {name} to be stopped"
-        );
+    ensure!(
+        property(&format!("init.svc.{SF}"))? == "stopped",
+        "KMS external takeover requires Android service {SF} to be stopped"
+    );
+    let mut saw_composer = false;
+    for composer in [COMPOSER, "vendor.hwcomposer-3"] {
+        if let Ok(state) = property(&format!("init.svc.{composer}")) {
+            if !state.is_empty() {
+                saw_composer = true;
+                ensure!(
+                    state == "stopped",
+                    "KMS external takeover requires Android service {composer} to be stopped (is {state})"
+                );
+            }
+        }
     }
+    ensure!(
+        saw_composer,
+        "KMS external takeover could not find a stopped HWC composer service"
+    );
     for path in DISPLAY_LOCKS {
         if display_lock_held(Path::new(path))? {
             return Ok(());

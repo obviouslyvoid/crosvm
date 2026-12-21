@@ -794,7 +794,7 @@ impl Frontend {
                 };
 
                 self.virtio_gpu
-                    .resource_create_3d(resource_id, resource_create_3d)
+                    .resource_create_2d(resource_id, resource_create_3d)
             }
             GpuCommand::ResourceUnref(info) => {
                 self.virtio_gpu
@@ -807,7 +807,9 @@ impl Frontend {
                 None,
             ),
             GpuCommand::ResourceFlush(info) => {
-                self.virtio_gpu.flush_resource(info.resource_id.to_native())
+                let resource_id = info.resource_id.to_native();
+                self.virtio_gpu.retry_scanout_udmabuf(resource_id, mem);
+                self.virtio_gpu.flush_resource(resource_id)
             }
             GpuCommand::TransferToHost2d(info) => {
                 let resource_id = info.resource_id.to_native();
@@ -845,7 +847,7 @@ impl Frontend {
                     let first = vecs.first().map(|&(a, l)| (a.0, l));
                     let result = self.virtio_gpu.attach_backing(resource_id, mem, vecs);
                     match &result {
-                        Ok(_) => info!(
+                        Ok(_) => debug!(
                             "GPU RESOURCE_ATTACH_BACKING complete id={} nr_entries={} first_entry={:?}",
                             resource_id, entry_count, first
                         ),
@@ -867,7 +869,7 @@ impl Frontend {
                 let resource_id = info.resource_id.to_native();
                 let result = self.virtio_gpu.detach_backing(resource_id);
                 match &result {
-                    Ok(_) => info!("GPU RESOURCE_DETACH_BACKING complete id={}", resource_id),
+                    Ok(_) => debug!("GPU RESOURCE_DETACH_BACKING complete id={}", resource_id),
                     Err(response) => error!(
                         "GPU RESOURCE_DETACH_BACKING failed id={} result={}",
                         resource_id, response
@@ -933,7 +935,7 @@ impl Frontend {
                     flags: info.flags.to_native(),
                 };
 
-                info!(
+                debug!(
                     "GPU RESOURCE_CREATE_3D request id={} target={} format={} bind=0x{:08x} dims={}x{}x{} array={} last={} samples={} flags=0x{:08x}",
                     resource_id,
                     resource_create_3d.target,
@@ -951,7 +953,7 @@ impl Frontend {
                     .virtio_gpu
                     .resource_create_3d(resource_id, resource_create_3d);
                 match &result {
-                    Ok(response) => info!(
+                    Ok(response) => debug!(
                         "GPU RESOURCE_CREATE_3D response id={} result={}",
                         resource_id, response
                     ),
@@ -1754,21 +1756,35 @@ impl Worker {
             // A pending flip fence bounds the wait: its fd wakes us the moment the display is
             // done, and the deadline turns a fence that never fires into a bounded hiccup
             // instead of a frozen guest compositor.
+            let exynos_kms = self.state.virtio_gpu.is_exynos_kms();
+            if exynos_kms {
+                self.state.virtio_gpu.poll_exynos_blank();
+            }
             let events = match self.state.next_flip_fence_deadline() {
                 Some(deadline) => {
-                    let timeout = deadline
+                    let mut timeout = deadline
                         .saturating_duration_since(std::time::Instant::now())
                         .max(Duration::from_millis(1));
+                    if exynos_kms {
+                        timeout = timeout.min(Duration::from_millis(50));
+                    }
                     event_manager
                         .wait_ctx
                         .wait_timeout(timeout)
                         .context("failed polling for gpu worker events")?
                 }
+                None if exynos_kms => event_manager
+                    .wait_ctx
+                    .wait_timeout(Duration::from_millis(50))
+                    .context("failed polling for gpu worker events")?,
                 None => event_manager
                     .wait_ctx
                     .wait()
                     .context("failed polling for gpu worker events")?,
             };
+            if exynos_kms {
+                self.state.virtio_gpu.poll_exynos_blank();
+            }
 
             let mut signal_used_cursor = false;
             let mut signal_used_ctrl = false;

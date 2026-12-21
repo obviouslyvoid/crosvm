@@ -201,22 +201,33 @@ where
 pub struct EvdevEventSource<T> {
     evt_source_impl: EventSourceImpl<T>,
     scales: BTreeMap<u16, AxisScale>,
+    grab: bool,
+    direct_touch: bool,
     diagnostic_start: Option<std::time::Instant>,
     keepalive: bool,
     slot: i32,
     contacts: std::collections::BTreeSet<i32>,
     report_complete: bool,
     last_report: std::time::Instant,
+    power_down_at: Option<std::time::Instant>,
+    power_forwarded: bool,
 }
 
 impl<T> EvdevEventSource<T>
 where
     T: Read + Write + AsRawDescriptor,
 {
-    pub(super) fn new(source: T, scales: BTreeMap<u16, AxisScale>) -> EvdevEventSource<T> {
+    pub(super) fn new(
+        source: T,
+        scales: BTreeMap<u16, AxisScale>,
+        grab: bool,
+        direct_touch: bool,
+    ) -> EvdevEventSource<T> {
         EvdevEventSource {
             evt_source_impl: EventSourceImpl::new(source, 16 * input_event::SIZE),
             scales,
+            grab,
+            direct_touch,
             diagnostic_start: (std::env::var_os("CROSVM_TOUCH_TRACE").is_some())
                 .then(std::time::Instant::now),
             keepalive: std::env::var_os("CROSVM_TOUCH_KEEPALIVE").is_some(),
@@ -224,6 +235,8 @@ where
             contacts: Default::default(),
             report_complete: true,
             last_report: std::time::Instant::now(),
+            power_down_at: None,
+            power_forwarded: false,
         }
     }
 }
@@ -239,12 +252,31 @@ where
     T: Read + Write + AsRawDescriptor,
 {
     fn idle_timeout(&self) -> Option<std::time::Duration> {
+        if self.power_down_at.is_some() && !self.power_forwarded {
+            return Some(std::time::Duration::from_millis(50));
+        }
         (self.keepalive && !self.contacts.is_empty())
             .then_some(std::time::Duration::from_millis(40))
     }
 
     fn idle_report(&mut self) {
-        if self.idle_timeout().is_some() && self.report_complete
+        if let Some(down_at) = self.power_down_at {
+            if !self.power_forwarded && down_at.elapsed() >= std::time::Duration::from_millis(700) {
+                self.power_forwarded = true;
+                self.evt_source_impl.queue.push_back(virtio_input_event {
+                    type_: linux_input_sys::constants::EV_KEY.into(),
+                    code: linux_input_sys::constants::KEY_POWER.into(),
+                    value: 1.into(),
+                });
+                self.evt_source_impl.queue.push_back(virtio_input_event {
+                    type_: EV_SYN.into(),
+                    code: SYN_REPORT.into(),
+                    value: 0.into(),
+                });
+                return;
+            }
+        }
+        if self.keepalive && !self.contacts.is_empty() && self.report_complete
             && self.evt_source_impl.queue.is_empty() && self.evt_source_impl.read_idx == 0
             && self.last_report.elapsed() >= std::time::Duration::from_millis(40)
         {
@@ -255,11 +287,17 @@ where
     }
 
     fn init(&mut self) -> Result<()> {
-        grab_evdev(self)
+        if self.grab {
+            grab_evdev(self)?;
+        }
+        Ok(())
     }
 
     fn finalize(&mut self) -> Result<()> {
-        ungrab_evdev(self)
+        if self.grab {
+            ungrab_evdev(self)?;
+        }
+        Ok(())
     }
 
     fn receive_events(&mut self) -> Result<usize> {
@@ -271,27 +309,58 @@ where
     }
 
     fn pop_available_event(&mut self) -> Option<virtio_input_event> {
-        let mut event = self.evt_source_impl.pop_available_event()?;
-        let kind = u16::from(event.type_);
-        let code = u16::from(event.code);
-        let value = i32::from(event.value);
-        if kind == EV_ABS && code == ABS_MT_SLOT { self.slot = value; }
-        if kind == EV_ABS && code == ABS_MT_TRACKING_ID {
-            if value < 0 { self.contacts.remove(&self.slot); }
-            else { self.contacts.insert(self.slot); }
-        }
-        self.report_complete = kind == EV_SYN && code == SYN_REPORT;
-        if self.report_complete { self.last_report = std::time::Instant::now(); }
-        if u16::from(event.type_) == EV_ABS {
-            if let Some(scale) = self.scales.get(&u16::from(event.code)) {
-                event.value = scale.position(i32::from(event.value)).into();
+        loop {
+            let mut event = self.evt_source_impl.pop_available_event()?;
+            let kind = u16::from(event.type_);
+            let code = u16::from(event.code);
+            let value = i32::from(event.value);
+            // Gate KEY_POWER: short press (<700ms) is handled by host display sentinel
+            // for instant panel blank/wake; long press (>=700ms) forwards to guest power menu.
+            if !self.grab && kind == linux_input_sys::constants::EV_KEY && code == linux_input_sys::constants::KEY_POWER {
+                if value == 1 && self.power_down_at.is_none() {
+                    self.power_down_at = Some(std::time::Instant::now());
+                    self.power_forwarded = false;
+                    continue;
+                } else if value == 0 {
+                    let was_forwarded = self.power_forwarded;
+                    self.power_down_at = None;
+                    self.power_forwarded = false;
+                    if !was_forwarded {
+                        continue;
+                    }
+                } else if !self.power_forwarded {
+                    continue;
+                }
             }
+            if self.direct_touch && kind == linux_input_sys::constants::EV_KEY {
+                match code {
+                    linux_input_sys::constants::BTN_TOUCH
+                    | linux_input_sys::constants::BTN_TOOL_FINGER
+                    | linux_input_sys::constants::BTN_TOOL_DOUBLETAP
+                    | linux_input_sys::constants::BTN_TOOL_TRIPLETAP
+                    | linux_input_sys::constants::BTN_TOOL_QUADTAP
+                    | linux_input_sys::constants::BTN_TOOL_QUINTTAP => {}
+                    _ => continue,
+                }
+            }
+            if kind == EV_ABS && code == ABS_MT_SLOT { self.slot = value; }
+            if kind == EV_ABS && code == ABS_MT_TRACKING_ID {
+                if value < 0 { self.contacts.remove(&self.slot); }
+                else { self.contacts.insert(self.slot); }
+            }
+            self.report_complete = kind == EV_SYN && code == SYN_REPORT;
+            if self.report_complete { self.last_report = std::time::Instant::now(); }
+            if u16::from(event.type_) == EV_ABS {
+                if let Some(scale) = self.scales.get(&u16::from(event.code)) {
+                    event.value = scale.position(i32::from(event.value)).into();
+                }
+            }
+            if let Some(start) = self.diagnostic_start {
+                eprintln!("KMS_TOUCH,{},{},{},{}", start.elapsed().as_micros(),
+                    u16::from(event.type_), u16::from(event.code), i32::from(event.value));
+            }
+            return Some(event);
         }
-        if let Some(start) = self.diagnostic_start {
-            eprintln!("KMS_TOUCH,{},{},{},{}", start.elapsed().as_micros(),
-                u16::from(event.type_), u16::from(event.code), i32::from(event.value));
-        }
-        Some(event)
     }
 
     fn send_event(&mut self, vio_evt: &virtio_input_event) -> Result<()> {
