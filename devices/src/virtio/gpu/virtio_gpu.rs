@@ -146,7 +146,7 @@ fn note_flush_route(outcome: &str) {
     let mut seen = SEEN.lock().unwrap();
     let set = seen.get_or_insert_with(Default::default);
     if set.insert(outcome.to_string()) {
-        base::warn!("FLUSH-ROUTE: {outcome}");
+        base::debug!("FLUSH-ROUTE: {outcome}");
     }
 }
 
@@ -299,7 +299,7 @@ fn create_scanout_udmabuf(
     }
     match driver.create_udmabuf(mem, &aligned_vecs[..]) {
         Ok(dmabuf) => {
-            info!(
+            base::debug!(
                 "scanout-udmabuf created res={} ({}x{}, {}->{} runs, {} bytes)",
                 resource.resource_id,
                 resource.width,
@@ -1247,7 +1247,7 @@ impl VirtioGpuScanout {
             };
             match import_result {
                 Ok(import_id) => {
-                    info!(
+                    base::debug!(
                         "scanout-udmabuf zero-copy import engaged: res={} {}x{} stride={} fourcc={:#x} backing={}",
                         resource.resource_id, width, height, stride, fourcc, resource.scanout_backing_bytes,
                     );

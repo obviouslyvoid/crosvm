@@ -1113,43 +1113,13 @@ impl DumbBuf {
 
 struct ExynosImport {
     file: Rc<File>,
-    dmabuf_fd: SafeDescriptor,
+    _dmabuf_fd: SafeDescriptor,
     _gem: Rc<Gem>,
     fb_id: u32,
-    width: u32,
-    height: u32,
-    stride: u32,
-    offset: u32,
-    /// Read-only CPU mapping for the scroll trace (0 = not mapped). Diagnostics only.
-    trace_map: std::cell::Cell<usize>,
-}
-
-impl ExynosImport {
-    /// Maps the buffer read-only once, for the scroll trace.
-    fn trace_ptr(&self) -> Option<*const u8> {
-        if self.trace_map.get() == 0 {
-            let len = self.offset as usize + self.stride as usize * self.height as usize;
-            // SAFETY: read-only shared mapping of a live dma-buf fd; unmapped in Drop.
-            let p = unsafe {
-                libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED,
-                    self.dmabuf_fd.as_raw_descriptor(), 0)
-            };
-            if p == libc::MAP_FAILED || p.is_null() {
-                return None;
-            }
-            self.trace_map.set(p as usize);
-        }
-        Some((self.trace_map.get() + self.offset as usize) as *const u8)
-    }
 }
 
 impl Drop for ExynosImport {
     fn drop(&mut self) {
-        if self.trace_map.get() != 0 {
-            let len = self.offset as usize + self.stride as usize * self.height as usize;
-            // SAFETY: trace_map was returned by mmap with this length.
-            unsafe { libc::munmap(self.trace_map.get() as *mut libc::c_void, len) };
-        }
         let mut fid = self.fb_id;
         let _ = ioctl(&self.file, 0xaf, &mut fid);
     }
@@ -1171,8 +1141,6 @@ struct ExynosDevice {
     crtc_props: BTreeMap<String, (u32, u64)>,
     /// Full-panel partial-update rectangle, attached to every commit (see commit_primary_atomic).
     full_partial_blob: u32,
-    /// Test only: reproduce the stale-HWC state (one small region, then NULL blobs).
-    repro_partial_blob: Option<u32>,
     bufs: [DumbBuf; 2],
     front: usize,
     frames: u64,
@@ -1189,13 +1157,6 @@ struct ExynosDevice {
     out_fence_prop: Option<u32>,
     /// Out-fence of the last NONBLOCK commit; waited before the next commit (upstream `wait`).
     pending: Option<SafeDescriptor>,
-    /// Out-fence stats per 300 zero-copy frames: commits that had to wait, longest wait.
-    fence_waited: u32,
-    fence_wait_max_us: u128,
-    /// Scroll trace (diagnostics, on while `$STAGE/flip-trace` exists; checked every 30 frames).
-    trace_on: bool,
-    trace_rows: Vec<u64>,
-    trace_t0: Option<std::time::Instant>,
     blanked: bool,
 }
 
@@ -1204,7 +1165,6 @@ impl ExynosDevice {
     /// does not signal within 1 s fails the flip and is dropped, so the display cannot wedge.
     fn wait(&mut self) -> Result<()> {
         if let Some(fence) = self.pending.take() {
-            let t0 = std::time::Instant::now();
             let mut p = libc::pollfd {
                 fd: fence.as_raw_descriptor(),
                 events: libc::POLLIN,
@@ -1212,11 +1172,6 @@ impl ExynosDevice {
             };
             // SAFETY: p is a valid pollfd for the duration of the call.
             let n = unsafe { libc::poll(&mut p, 1, 1000) };
-            let us = t0.elapsed().as_micros();
-            if us > 50 {
-                self.fence_waited += 1;
-            }
-            self.fence_wait_max_us = self.fence_wait_max_us.max(us);
             ensure!(
                 n > 0
                     && p.revents & libc::POLLIN != 0
@@ -1437,24 +1392,6 @@ impl ExynosDevice {
         } else {
             0
         };
-        // Test only, never set by any launcher: the file holds a row count. The first commit then
-        // carries a partial region of only those top rows and every later commit a NULL blob,
-        // which is exactly what a stale HWC region plus `partial_region=0` used to produce.
-        let repro_partial_blob = std::fs::read_to_string("/data/local/tmp/oneos-ios-kvm/kms-partial-repro")
-            .ok()
-            .and_then(|t| t.trim().parse::<u32>().ok())
-            .filter(|rows| *rows > 0 && *rows < height && full_partial_blob != 0)
-            .and_then(|rows| {
-                let rect: [u32; 2] = [0, (width & 0xffff) | ((rows & 0xffff) << 16)];
-                let mut cb = CreateBlob {
-                    data: rect.as_ptr() as u64,
-                    length: std::mem::size_of_val(&rect) as u32,
-                    blob_id: 0,
-                };
-                ioctl(&file, 0xbd, &mut cb).ok()?;
-                base::warn!("kms-exynos: REPRODUCTION MODE: first commit partial_region={}x{}, then NULL", width, rows);
-                Some(cb.blob_id)
-            });
 
         let b0 = DumbBuf::create(&file, width, height)?;
         let b1 = match DumbBuf::create(&file, width, height) {
@@ -1538,7 +1475,6 @@ impl ExynosDevice {
             old_planes,
             crtc_props,
             full_partial_blob,
-            repro_partial_blob,
             bufs: [b0, b1],
             front: 0,
             frames: 0,
@@ -1550,11 +1486,6 @@ impl ExynosDevice {
             cursor_surface: false,
             out_fence_prop,
             pending: None,
-            fence_waited: 0,
-            fence_wait_max_us: 0,
-            trace_on: false,
-            trace_rows: Vec::new(),
-            trace_t0: None,
             blanked: false,
         })
     }
@@ -1630,14 +1561,9 @@ impl ExynosDevice {
         let dmabuf_fd = unsafe { SafeDescriptor::from_raw_descriptor(dup_fd) };
         Ok(Rc::new(ExynosImport {
             file: self.file.clone(),
-            dmabuf_fd,
+            _dmabuf_fd: dmabuf_fd,
             _gem: gem,
             fb_id: fb.id,
-            width: fb_width,
-            height,
-            stride,
-            offset,
-            trace_map: std::cell::Cell::new(0),
         }))
     }
 
@@ -1650,14 +1576,7 @@ impl ExynosDevice {
         // Clear any stale Android HWC partial-update damage rect on the CRTC so Exynos DPU
         // always sends the full 1080x2340 frame to the command-mode OLED panel.
         if let Some((pr, _)) = self.crtc_props.get("partial_region") {
-            let region = match self.repro_partial_blob.take() {
-                Some(strip) => {
-                    self.repro_partial_blob = Some(0);
-                    strip
-                }
-                None => self.full_partial_blob,
-            };
-            req.add(self.crtc_id, *pr, region as u64);
+            req.add(self.crtc_id, *pr, self.full_partial_blob as u64);
         }
         if let Some((mo, _)) = self.crtc_props.get("modeset_only") {
             req.add(self.crtc_id, *mo, 0);
@@ -1707,79 +1626,6 @@ impl ExynosDevice {
         Ok(None)
     }
 
-    /// Scroll trace: one signature per row (16 sampled pixels), then the vertical shift that best
-    /// matches the previous flipped frame over rows 400..2000 (non-uniform rows only). A steady
-    /// scroll gives shifts of one sign; a jump back shows as a sign flip. Read-only.
-    fn trace_frame(&mut self, imp: &ExynosImport, fb_id: u32) {
-        if self.dmabuf_frames % 30 == 0 {
-            let on = std::path::Path::new("/data/local/tmp/oneos-ios-kvm/flip-trace").exists();
-            if on != self.trace_on {
-                base::info!("flip-trace: {}", if on { "on" } else { "off" });
-                self.trace_rows.clear();
-                self.trace_t0 = Some(std::time::Instant::now());
-            }
-            self.trace_on = on;
-        }
-        if !self.trace_on {
-            return;
-        }
-        let Some(base_ptr) = imp.trace_ptr() else { return };
-        let h = imp.height as usize;
-        let stride = imp.stride as usize;
-        let w = self.width as usize;
-        let mut sync_r = DmaSync { flags: 1 }; // START | READ
-        // SAFETY: DMA_BUF_IOCTL_SYNC on a live dma-buf fd.
-        unsafe { libc::ioctl(imp.dmabuf_fd.as_raw_descriptor(), 0x40086200u64 as _, &mut sync_r) };
-        let mut rows = Vec::with_capacity(h);
-        for y in 0..h {
-            // SAFETY: the mapping covers offset + stride * height bytes.
-            let row = unsafe { std::slice::from_raw_parts(base_ptr.add(y * stride) as *const u32, w) };
-            let first = row[w / 32] & 0x00ff_ffff;
-            let mut sig: u64 = 0xcbf2_9ce4_8422_2325;
-            let mut uniform = true;
-            for k in 0..16 {
-                let px = row[(2 * k + 1) * w / 32] & 0x00ff_ffff;
-                uniform &= px == first;
-                sig = (sig ^ px as u64).wrapping_mul(0x100_0000_01b3);
-            }
-            rows.push(if uniform { 0 } else { sig | 1 });
-        }
-        let mut sync_e = DmaSync { flags: 4 | 1 }; // END | READ
-        // SAFETY: as above.
-        unsafe { libc::ioctl(imp.dmabuf_fd.as_raw_descriptor(), 0x40086200u64 as _, &mut sync_e) };
-        let (lo, hi) = (400usize.min(h), 2000usize.min(h));
-        let textured = rows[lo..hi].iter().filter(|r| **r != 0).count();
-        let (mut best, mut best_n, mut zero_n) = (0i32, 0usize, 0usize);
-        if self.trace_rows.len() == h {
-            for d in -300i32..=300 {
-                let mut n = 0usize;
-                for y in lo..hi {
-                    let py = y as i32 - d;
-                    if py < 0 || py as usize >= h {
-                        continue;
-                    }
-                    let r = rows[y];
-                    if r != 0 && r == self.trace_rows[py as usize] {
-                        n += 1;
-                    }
-                }
-                if d == 0 {
-                    zero_n = n;
-                }
-                if n > best_n {
-                    best_n = n;
-                    best = d;
-                }
-            }
-        }
-        let t = self.trace_t0.map(|t| t.elapsed().as_micros()).unwrap_or(0);
-        base::info!(
-            "flip-trace t={}us fb={} shift={} match={}/{} same={}",
-            t, fb_id, best, best_n, textured, zero_n
-        );
-        self.trace_rows = rows;
-    }
-
     fn enter_blank(&mut self) {
         self.blanked = true;
         let _ = self.wait();
@@ -1789,7 +1635,7 @@ impl ExynosDevice {
             ..Default::default()
         };
         match ioctl(&self.file, 0xa2, &mut off) {
-            Ok(()) => base::info!("kms-exynos: blanked panel via CRTC disable"),
+            Ok(()) => base::debug!("kms-exynos: blanked panel via CRTC disable"),
             Err(e) => {
                 base::warn!("kms-exynos: CRTC disable failed ({e:#}), falling back to black FB");
                 // SAFETY: self.bufs[0].map is a valid mmap of self.bufs[0].size bytes.
@@ -1820,7 +1666,7 @@ impl ExynosDevice {
             ..Default::default()
         };
         match ioctl(&self.file, 0xa2, &mut crtc) {
-            Ok(()) => base::info!("kms-exynos: woke panel via SETCRTC (fb={wake_fb})"),
+            Ok(()) => base::debug!("kms-exynos: woke panel via SETCRTC (fb={wake_fb})"),
             Err(e) => base::warn!("kms-exynos: wake SETCRTC failed ({e:#})"),
         }
         panel_kick_backlight();
@@ -1872,10 +1718,6 @@ impl ExynosDevice {
         }
         // The previous guest frame must have reached the panel before the next commit.
         self.wait()?;
-        let t0 = std::time::Instant::now();
-        // virtio_gpu.rs already cleaned resource.host_backing to PoC via dc civac right before
-        // flip_to(), so skip the redundant DMA_BUF_IOCTL_SYNC dcache_clean_poc here (~1.5 ms/frame).
-        let t1 = std::time::Instant::now();
         if self.dmabuf_frames == 0 {
             // Hand-over from the boot/dumb framebuffers to the guest's own scanout: do it as a full
             // modeset (legacy SETCRTC), the one operation seen to reach the panel even in sessions
@@ -1891,7 +1733,7 @@ impl ExynosDevice {
                 ..Default::default()
             };
             match ioctl(&self.file, 0xa2, &mut crtc) {
-                Ok(()) => base::info!("kms-exynos: guest scanout handed over by full modeset (fb={})", imp.fb_id),
+                Ok(()) => base::debug!("kms-exynos: guest scanout handed over by full modeset (fb={})", imp.fb_id),
                 Err(e) => base::warn!("kms-exynos: hand-over modeset failed ({e:#}); continuing with atomic flips"),
             }
             panel_kick_backlight();
@@ -1900,100 +1742,12 @@ impl ExynosDevice {
         let fence = self
             .commit_primary_atomic(imp.fb_id, true)
             .context("exynos atomic zero-copy flip")?;
-        let t2 = std::time::Instant::now();
-        self.current_import = Some(imp.clone());
+        self.current_import = Some(imp);
         self.dmabuf_frames += 1;
-        if self.dmabuf_frames == 1 {
-            let live = properties(&self.file, self.crtc_id, CRTC)
-                .ok()
-                .and_then(|p| p.get("partial_region").map(|v| v.1));
-            base::info!(
-                "kms-exynos: partial_region after first zero-copy flip = {:?} (full-panel blob {}): {}",
-                live,
-                self.full_partial_blob,
-                if live == Some(self.full_partial_blob as u64) && self.full_partial_blob != 0 {
-                    "FULL-FRAME TRANSFER PINNED"
-                } else {
-                    "NOT PINNED"
-                }
-            );
-        }
         self.frames += 1;
         if self.frames <= 3 {
             panel_kick_backlight();
             let _ = std::fs::write("/sys/class/sec/tsp/enabled", "2,1\n");
-        }
-        if self.dmabuf_frames == 1 || self.dmabuf_frames == 10 || self.dmabuf_frames == 60 || self.dmabuf_frames % 300 == 0 {
-            // Read-only pixel sample of the udmabuf to verify non-zero guest pixels.
-            let sample_len = (imp.stride as usize).saturating_mul(imp.height as usize);
-            let (mut lit, mut first_px) = (0u32, 0u32);
-            let mut sync_r = DmaSync { flags: 1 }; // DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ
-            let _ = unsafe { libc::ioctl(imp.dmabuf_fd.as_raw_descriptor(), 0x40086200u64 as _, &mut sync_r) };
-            let ptr = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    sample_len,
-                    libc::PROT_READ,
-                    libc::MAP_SHARED,
-                    imp.dmabuf_fd.as_raw_descriptor(),
-                    0,
-                )
-            };
-            if ptr != libc::MAP_FAILED && !ptr.is_null() {
-                let words = unsafe { std::slice::from_raw_parts(ptr as *const u32, sample_len / 4) };
-                let stride_px = (imp.stride / 4) as usize;
-                let step_y = (imp.height as usize / 25).max(1);
-                let step_x = (self.width as usize / 10).max(1);
-                for y in (0..imp.height as usize).step_by(step_y).take(25) {
-                    for x in (0..self.width as usize).step_by(step_x).take(10) {
-                        let px = words[y * stride_px + x] & 0x00ff_ffff;
-                        if px != 0 {
-                            lit += 1;
-                            if first_px == 0 {
-                                first_px = px;
-                            }
-                        }
-                    }
-                }
-                unsafe { libc::munmap(ptr, sample_len) };
-            }
-            let mut sync_re = DmaSync { flags: 4 | 1 }; // DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ
-            let _ = unsafe { libc::ioctl(imp.dmabuf_fd.as_raw_descriptor(), 0x40086200u64 as _, &mut sync_re) };
-            if self.dmabuf_frames == 1 {
-                base::info!(
-                    "kms-exynos: ATOMIC ZERO-COPY udmabuf -> exynos-drm ACTIVE (plane={}, fb={}, fb_w={}, crop={}x{}, stride={}, lit={}/250 px=0x{:06x}, sync={}us atomic={}us)",
-                    self.primary.id,
-                    imp.fb_id,
-                    imp.width,
-                    self.width,
-                    self.height,
-                    imp.stride,
-                    lit,
-                    first_px,
-                    t1.duration_since(t0).as_micros(),
-                    t2.duration_since(t1).as_micros(),
-                );
-            } else {
-                base::info!(
-                    "kms-exynos: atomic zero-copy frame #{} (fb={}, cpu={}, lit={}/250 px=0x{:06x}, sync={}us atomic={}us)",
-                    self.dmabuf_frames,
-                    imp.fb_id,
-                    self.frames.saturating_sub(self.dmabuf_frames),
-                    lit,
-                    first_px,
-                    t1.duration_since(t0).as_micros(),
-                    t2.duration_since(t1).as_micros(),
-                );
-            }
-        }
-        if self.dmabuf_frames % 300 == 0 {
-            base::info!(
-                "kms-exynos: out-fence over last 300 zero-copy frames: {} commits waited, longest {} us",
-                self.fence_waited,
-                self.fence_wait_max_us
-            );
-            self.fence_waited = 0;
-            self.fence_wait_max_us = 0;
         }
         Ok(fence)
     }

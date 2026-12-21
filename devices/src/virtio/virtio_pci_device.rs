@@ -414,7 +414,7 @@ impl VirtioPciDevice {
             ),
             DeviceType::Gpu => (
                 PciClassCode::DisplayController,
-                &PciDisplaySubclass::Other as &dyn PciSubclass,
+                &PciDisplaySubclass::VgaCompatibleController as &dyn PciSubclass,
             ),
             DeviceType::Input => (
                 PciClassCode::InputDevice,
