@@ -998,20 +998,25 @@ impl Drop for MsmPrime {
     }
 }
 
+/// Turns the backlight on at its current level. Zero means that blanking turned it off: use the
+/// last level seen then.
 fn panel_kick_backlight() {
+    static LAST_LEVEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(2500);
     let _ = std::fs::write("/sys/class/backlight/panel/bl_power", "0\n");
     if let Ok(s) = std::fs::read_to_string("/sys/class/backlight/panel/brightness") {
-        let mut cur: i32 = s.trim().parse().unwrap_or(2500);
-        if cur < 800 {
-            cur = 2500;
+        let mut cur: i32 = s.trim().parse().unwrap_or(0);
+        if cur > 0 {
+            LAST_LEVEL.store(cur, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            cur = LAST_LEVEL.load(std::sync::atomic::Ordering::Relaxed);
         }
         let _ = std::fs::write("/sys/class/backlight/panel/brightness", format!("{cur}\n"));
     }
 }
 
 /// A CPU-written scanout buffer for exynos-drm. Not a DRM dumb buffer: exynos-drm never releases the dma-buf
-/// behind a dumb buffer (each one stayed attached to 19100000.drmdecon, held by nothing, until a phone reboot:
-/// 2 per session from crosvm, 2 from the oneos-ios-drm sentinel, 2026-12-19). The memory is a sealed memfd
+/// behind a dumb buffer (each one stays attached to 19100000.drmdecon, held by nothing, until a phone reboot).
+/// The memory is a sealed memfd
 /// wrapped as a udmabuf and PRIME-imported, the path the zero-copy guest frames take, which exynos-drm does
 /// release (udmabuf count unchanged across a session). udmabuf reaches card1 only (docs/safety.md rule 1).
 struct DumbBuf {
@@ -1039,7 +1044,7 @@ impl DumbBuf {
         let mut buf = Self { handle: 0, fb_id: 0, pitch, size, map: std::ptr::null_mut(), memfd: -1, dmabuf: -1 };
         // SAFETY: plain syscalls on descriptors this function owns; every failure path ends in destroy().
         unsafe {
-            let name = b"oneos-scanout\0";
+            let name = b"droidvm-scanout\0";
             buf.memfd = libc::syscall(libc::SYS_memfd_create, name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) as i32;
             if buf.memfd < 0 || libc::ftruncate(buf.memfd, size as libc::off_t) < 0 {
                 let err = std::io::Error::last_os_error();
@@ -1086,6 +1091,21 @@ impl DumbBuf {
         Ok(buf)
     }
 
+    /// Writes CPU caches back to memory: the display controller does not snoop them.
+    fn flush_cpu_cache(&self) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            const LINE: usize = 64;
+            let base = self.map as usize;
+            for addr in (base..base + self.size).step_by(LINE) {
+                // SAFETY: cache maintenance by VA on the page-aligned mapping this buffer owns.
+                unsafe { std::arch::asm!("dc civac, {0}", in(reg) addr) };
+            }
+            // SAFETY: barrier only.
+            unsafe { std::arch::asm!("dsb sy") };
+        }
+    }
+
     fn destroy(&mut self, file: &File) {
         if !self.map.is_null() && self.size > 0 {
             // SAFETY: map/size came from mmap above.
@@ -1127,7 +1147,7 @@ impl Drop for ExynosImport {
 
 /// Exynos DRM atomic zero-copy scanout device (/dev/dri/card1).
 /// Uses DRM_IOCTL_MODE_ATOMIC on the primary plane (just like Android vendor.hwcomposer-3) so
-/// 64B-aligned 1088px-wide (stride=4352) iOS IOSurfaces crop cleanly to SRC_W=1080 -> CRTC_W=1080
+/// 64B-aligned 1088px-wide (stride=4352) buffers crop cleanly to SRC_W=1080 -> CRTC_W=1080
 /// with zero CPU copy and zero diagonal skew. Non-native UEFI frames fall back to DumbBuf.
 struct ExynosDevice {
     file: Rc<File>,
@@ -1148,6 +1168,8 @@ struct ExynosDevice {
     imports: BTreeMap<u32, Rc<ExynosImport>>,
     gems: BTreeMap<u32, Weak<Gem>>,
     current_import: Option<Rc<ExynosImport>>,
+    /// The current framebuffer was flushed again while its flip was pending.
+    redraw_pending: bool,
     main_surface: bool,
     cursor_surface: bool,
     /// CRTC `OUT_FENCE_PTR` property. With it, guest flips are committed NONBLOCK and the
@@ -1201,9 +1223,8 @@ impl ExynosDevice {
                 value: 1,
             },
         )?;
-        // Another client can still be master for a few seconds after One UI's composer was killed (seen
-        // 2026-12-15: EBUSY 4.7 s after vendor.hwcomposer-3's SIGKILL; every SETCRTC then failed with EACCES and
-        // the GPU device could not start, so the VM exited at once). Wait for the master to be free.
+        // Another client can still be master for a few seconds after One UI's composer was killed
+        // (EBUSY). Every SETCRTC would then fail with EACCES and the GPU device could not start. Wait for the master to be free.
         let t0 = std::time::Instant::now();
         let mut got = master(&file, true);
         while got.is_err() && t0.elapsed() < std::time::Duration::from_secs(10) {
@@ -1297,10 +1318,9 @@ impl ExynosDevice {
                 16 => 50,
                 _ => 10,
             };
-            // ONEOS_KMS_HZ picks the panel mode with that refresh rate (the app runs iOS at 60 Hz by default:
-            // a frame budget this SoC holds, and half the GPU/CPU work and panel power of 120 Hz). Else the
-            // connector's preferred mode.
-            let want_hz: Option<u32> = std::env::var("ONEOS_KMS_HZ").ok().and_then(|v| v.parse().ok());
+            // DROIDVM_KMS_HZ picks the panel mode with that refresh rate. Else the connector's
+            // preferred mode.
+            let want_hz: Option<u32> = std::env::var("DROIDVM_KMS_HZ").ok().and_then(|v| v.parse().ok());
             let mode = want_hz
                 .and_then(|hz| modes.iter().find(|m| m.refresh == hz).copied())
                 .or_else(|| modes.iter().find(|m| (m.kind & 8) != 0).copied())
@@ -1372,7 +1392,7 @@ impl ExynosDevice {
         // Exynos command-mode DPU only transfers the CRTC's `partial_region` rectangle to the
         // panel on a plain (non-modeset) commit. Android HWC leaves that property at whatever One
         // UI's last frame damaged; a NULL blob keeps the DPU's previous region. So a session could
-        // start with every iOS frame clipped to a stale strip: the panel kept the cyan modeset
+        // start with every guest frame clipped to a stale strip: the panel kept the cyan modeset
         // frame and nothing else, depending only on what One UI drew last. Pin a full-panel rect.
         // Blob layout (read back from HWC's own blobs): [x | y << 16, w | h << 16].
         let full_partial_blob = if crtc_props.contains_key("partial_region") {
@@ -1482,6 +1502,7 @@ impl ExynosDevice {
             imports: BTreeMap::new(),
             gems: BTreeMap::new(),
             current_import: None,
+            redraw_pending: false,
             main_surface: false,
             cursor_surface: false,
             out_fence_prop,
@@ -1640,6 +1661,7 @@ impl ExynosDevice {
                 base::warn!("kms-exynos: CRTC disable failed ({e:#}), falling back to black FB");
                 // SAFETY: self.bufs[0].map is a valid mmap of self.bufs[0].size bytes.
                 unsafe { std::ptr::write_bytes(self.bufs[0].map, 0, self.bufs[0].size); }
+                self.bufs[0].flush_cpu_cache();
                 if let Err(e2) = self.commit_primary_atomic(self.bufs[0].fb_id, false) {
                     base::warn!("kms-exynos: black FB commit failed: {e2:#}");
                 }
@@ -1684,6 +1706,33 @@ impl ExynosDevice {
         }
     }
 
+    /// Presents an update that `present_import` skipped. The worker calls this at least every
+    /// 50 ms, so the last update of a burst always reaches the panel.
+    fn poll_redraw(&mut self) {
+        if !self.redraw_pending || self.blanked || self.flip_pending() {
+            return;
+        }
+        self.redraw_pending = false;
+        if let Some(imp) = self.current_import.clone() {
+            if let Err(e) = self.present_import(imp) {
+                base::warn!("kms-exynos: deferred redraw failed: {e:#}");
+            }
+        }
+    }
+
+    fn flip_pending(&self) -> bool {
+        let Some(pending) = self.pending.as_ref() else {
+            return false;
+        };
+        let mut pfd = libc::pollfd {
+            fd: pending.as_raw_descriptor(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: valid pollfd on owned sync_file fd.
+        unsafe { libc::poll(&mut pfd, 1, 0) == 0 }
+    }
+
     fn present_import(&mut self, imp: Rc<ExynosImport>) -> Result<Option<SafeDescriptor>> {
         // When host Power-button screen blanking is active, keep the panel off while retaining
         // current_import so waking restores the latest guest framebuffer immediately.
@@ -1701,21 +1750,13 @@ impl ExynosDevice {
         }
         // UEFI GOP / GRUB flushes once per character (~2400 flushes to the exact same fb_id).
         // If we are still inside the same 120 Hz VSYNC window on the same framebuffer and the
-        // previous out-fence is still pending, skip the redundant VSYNC stall.
-        if self.current_import.as_ref().map(|c| c.fb_id) == Some(imp.fb_id) {
-            if let Some(ref pending) = self.pending {
-                let mut pfd = libc::pollfd {
-                    fd: pending.as_raw_descriptor(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // SAFETY: valid pollfd on owned sync_file fd.
-                let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
-                if rc == 0 {
-                    return Ok(None);
-                }
-            }
+        // previous out-fence is still pending, leave the update to `poll_redraw` instead of
+        // stalling until VSYNC.
+        if self.current_import.as_ref().map(|c| c.fb_id) == Some(imp.fb_id) && self.flip_pending() {
+            self.redraw_pending = true;
+            return Ok(None);
         }
+        self.redraw_pending = false;
         // The previous guest frame must have reached the panel before the next commit.
         self.wait()?;
         if self.dmabuf_frames == 0 {
@@ -1754,7 +1795,8 @@ impl ExynosDevice {
 
     fn present_idx(&mut self, idx: usize) -> Result<()> {
         self.wait()?;
-        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        self.bufs[idx].flush_cpu_cache();
+        self.redraw_pending = false;
         let fb_id = self.bufs[idx].fb_id;
         // Use NONBLOCK atomic commit with out-fence so UEFI/GRUB character flushes don't stall
         // synchronously on VSYNC inside the ioctl.
@@ -1783,7 +1825,7 @@ impl Drop for ExynosDevice {
         );
         // Take the guest's buffer off the plane with a commit before its framebuffer and handle go away.
         // A framebuffer that was still being scanned out when crosvm exited stayed pinned in exynos-drm
-        // for good (six 10 MB udmabufs attached to the DPU with no owner, 2026-12-16).
+        // for good.
         if let Err(e) = self.wait() {
             base::warn!("kms-exynos: last out-fence before close: {e:#}");
         }
@@ -2012,7 +2054,9 @@ impl DisplayT for DisplayKms {
     }
     fn poll_exynos_blank(&mut self) {
         if let KmsBackend::Exynos(ref exy) = self.backend {
-            exy.borrow_mut().poll_blank();
+            let mut exy = exy.borrow_mut();
+            exy.poll_blank();
+            exy.poll_redraw();
         }
     }
     fn create_surface(
