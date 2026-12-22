@@ -1792,7 +1792,7 @@ impl Worker {
                         .saturating_duration_since(std::time::Instant::now())
                         .max(Duration::from_millis(1));
                     if exynos_kms {
-                        timeout = timeout.min(Duration::from_millis(50));
+                        timeout = timeout.min(self.state.virtio_gpu.exynos_poll_interval());
                     }
                     event_manager
                         .wait_ctx
@@ -1801,7 +1801,7 @@ impl Worker {
                 }
                 None if exynos_kms => event_manager
                     .wait_ctx
-                    .wait_timeout(Duration::from_millis(50))
+                    .wait_timeout(self.state.virtio_gpu.exynos_poll_interval())
                     .context("failed polling for gpu worker events")?,
                 None => event_manager
                     .wait_ctx

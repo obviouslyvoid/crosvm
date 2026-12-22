@@ -2034,6 +2034,10 @@ impl VirtioGpu {
         self.display.borrow_mut().poll_exynos_blank();
     }
 
+    pub fn exynos_poll_interval(&self) -> std::time::Duration {
+        self.display.borrow().exynos_poll_interval()
+    }
+
     /// Re-presents every active scanout's current resource onto a newly attached display consumer
     /// (such as when DroidVM reopens its display Activity after backgrounding) so an idle guest
     /// desktop appears immediately instead of waiting for the next guest `RESOURCE_FLUSH`.

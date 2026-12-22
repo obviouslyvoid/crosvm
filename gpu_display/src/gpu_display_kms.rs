@@ -19,6 +19,7 @@ use base::{
 use sync::Waitable;
 use vm_control::gpu::DisplayParameters;
 
+use crate::kms_cursor::{self, CursorState};
 use crate::{
     DisplayExternalResourceImport, DisplayT, FlipToExtraInfo, GpuDisplayError,
     GpuDisplayFramebuffer, GpuDisplayResult, GpuDisplaySurface, SemaphoreTimepoint, SurfaceType,
@@ -338,6 +339,7 @@ impl Request {
         )
     }
 }
+#[derive(Clone)]
 struct Plane {
     id: u32,
     props: BTreeMap<String, (u32, u64)>,
@@ -1038,7 +1040,8 @@ struct UdmabufCreate {
 }
 
 impl DumbBuf {
-    fn create(file: &File, w: u32, h: u32) -> Result<Self> {
+    /// `depth` 24 makes an XRGB8888 framebuffer, 32 an ARGB8888 one.
+    fn create(file: &File, w: u32, h: u32, depth: u32) -> Result<Self> {
         let pitch = w * 4;
         let size = ((pitch as usize * h as usize) + 4095) & !4095;
         let mut buf = Self { handle: 0, fb_id: 0, pitch, size, map: std::ptr::null_mut(), memfd: -1, dmabuf: -1 };
@@ -1082,7 +1085,7 @@ impl DumbBuf {
             return Err(e).context("PRIME_FD_TO_HANDLE scanout udmabuf");
         }
         buf.handle = p.handle;
-        let mut fb = FbCmd { width: w, height: h, pitch, bpp: 32, depth: 24, handle: buf.handle, ..Default::default() };
+        let mut fb = FbCmd { width: w, height: h, pitch, bpp: 32, depth, handle: buf.handle, ..Default::default() };
         if let Err(e) = ioctl(file, 0xae, &mut fb) {
             buf.destroy(file);
             return Err(e).context("ADDFB scanout udmabuf");
@@ -1172,6 +1175,21 @@ struct ExynosDevice {
     redraw_pending: bool,
     main_surface: bool,
     cursor_surface: bool,
+    cursor: CursorState,
+    /// Planes that may be able to show the pointer, best first. One that the driver refuses is
+    /// dropped. With none left, the desktop goes on without a pointer.
+    cursor_planes: Vec<Plane>,
+    /// A plane that has shown the pointer is kept, whatever fails later.
+    cursor_plane_works: bool,
+    /// Created when the guest first shows a pointer. Only the one not on screen is drawn into.
+    cursor_bufs: Option<[DumbBuf; 2]>,
+    cursor_front: usize,
+    /// Image generation and shift in `cursor_bufs[cursor_front]`.
+    cursor_drawn: Option<(u64, (i32, i32))>,
+    /// The pointer's plane is enabled on the CRTC.
+    cursor_on: bool,
+    /// Framebuffer of the last commit on the primary plane, for commits that only move the pointer.
+    front_fb: u32,
     /// CRTC `OUT_FENCE_PTR` property. With it, guest flips are committed NONBLOCK and the
     /// out-fence is handed back as the flip completion fence, like upstream's SDE `PP_DONE`
     /// path (`Device::present`): the guest's RESOURCE_FLUSH completes when the panel has the
@@ -1346,6 +1364,7 @@ impl ExynosDevice {
         ioctl(&file, 0xb5, &mut pr)?;
         let mut primary: Option<Plane> = None;
         let mut old_planes = Vec::new();
+        let mut cursor_planes: Vec<(u32, Plane)> = Vec::new();
         for pid in pids {
             let mut pi = PlaneInfo {
                 id: pid,
@@ -1383,10 +1402,27 @@ impl ExynosDevice {
             };
             if primary.is_none() && kind == 1 {
                 primary = Some(plane);
-            } else if pi.crtc == crtc_id {
+                continue;
+            }
+            // Type 0 is an overlay plane, type 2 a cursor plane. A plane Android was using comes
+            // last: it can still carry private state from Android's last frame.
+            if kind != 1
+                && (pi.crtc == 0 || pi.crtc == crtc_id)
+                && plane.formats.contains(&DRM_FORMAT_ARGB8888)
+            {
+                let rank = 2 * u32::from(pi.crtc != 0) + u32::from(kind != 2);
+                cursor_planes.push((rank, plane.clone()));
+            }
+            if pi.crtc == crtc_id {
                 old_planes.push(plane);
             }
         }
+        cursor_planes.sort_by_key(|(rank, _)| *rank);
+        let cursor_planes: Vec<Plane> = cursor_planes.into_iter().map(|(_, p)| p).collect();
+        base::info!(
+            "kms-exynos: pointer plane candidates {:?}",
+            cursor_planes.iter().map(|p| p.id).collect::<Vec<_>>()
+        );
         let primary = primary.context("no Exynos primary DRM plane found")?;
         let crtc_props = properties(&file, crtc_id, CRTC).unwrap_or_default();
         // Exynos command-mode DPU only transfers the CRTC's `partial_region` rectangle to the
@@ -1413,8 +1449,8 @@ impl ExynosDevice {
             0
         };
 
-        let b0 = DumbBuf::create(&file, width, height)?;
-        let b1 = match DumbBuf::create(&file, width, height) {
+        let b0 = DumbBuf::create(&file, width, height, 24)?;
+        let b1 = match DumbBuf::create(&file, width, height, 24) {
             Ok(b) => b,
             Err(e) => {
                 let mut b0 = b0;
@@ -1505,6 +1541,14 @@ impl ExynosDevice {
             redraw_pending: false,
             main_surface: false,
             cursor_surface: false,
+            cursor: CursorState::new(),
+            cursor_planes,
+            cursor_plane_works: false,
+            cursor_bufs: None,
+            cursor_front: 0,
+            cursor_drawn: None,
+            cursor_on: false,
+            front_fb: 0,
             out_fence_prop,
             pending: None,
             blanked: false,
@@ -1593,6 +1637,101 @@ impl ExynosDevice {
     /// upstream's SDE `Device::present` does; otherwise it blocks and returns None. Callers
     /// must `wait()` first: a NONBLOCK commit still in flight makes the next one fail (EBUSY).
     fn commit_primary_atomic(&mut self, fb_id: u32, want_fence: bool) -> Result<Option<SafeDescriptor>> {
+        let pointer = self.prepare_cursor();
+        let (result, refused) = kms_cursor::commit_with_fallback(pointer.is_some(), |with| {
+            self.commit_planes(fb_id, want_fence, pointer.filter(|_| with))
+        });
+        if let Some(e) = refused {
+            let plane = self.cursor_planes[0].id;
+            if self.cursor_plane_works {
+                base::warn!("kms-exynos: frame shown without the pointer (plane {plane}): {e:#}");
+            } else {
+                base::warn!("kms-exynos: plane {plane} cannot show the pointer: {e:#}");
+                self.cursor_planes.remove(0);
+                if self.cursor_planes.is_empty() {
+                    base::error!("kms-exynos: no plane can show the pointer; it stays hidden");
+                }
+            }
+        }
+        if result.is_ok() {
+            self.front_fb = fb_id;
+        }
+        result
+    }
+
+    /// Draws the pointer into the buffer that is not on screen, unless the current one already
+    /// has this image. Returns the buffer and the plane position, or None to show no pointer.
+    /// Like a commit, this must come after `wait()`: before that the panel may still read either.
+    fn prepare_cursor(&mut self) -> Option<(usize, i32, i32)> {
+        if self.blanked || self.cursor_planes.is_empty() {
+            return None;
+        }
+        let place = self.cursor.placement((self.width, self.height))?;
+        if self.cursor_bufs.is_none() {
+            let make = || DumbBuf::create(&self.file, kms_cursor::SIZE, kms_cursor::SIZE, 32);
+            let bufs = make().and_then(|mut a| match make() {
+                Ok(b) => Ok([a, b]),
+                Err(e) => {
+                    a.destroy(&self.file);
+                    Err(e)
+                }
+            });
+            match bufs {
+                Ok(bufs) => self.cursor_bufs = Some(bufs),
+                Err(e) => {
+                    base::error!("kms-exynos: no pointer buffers, it stays hidden: {e:#}");
+                    self.cursor_planes.clear();
+                    return None;
+                }
+            }
+        }
+        let want = (self.cursor.generation(), place.shift);
+        if self.cursor_drawn != Some(want) {
+            let back = 1 - self.cursor_front;
+            let buf = &self.cursor_bufs.as_ref()?[back];
+            // SAFETY: map covers size bytes, is page-aligned, and stays mapped while buf lives.
+            let dst = unsafe { std::slice::from_raw_parts_mut(buf.map as *mut u32, buf.size / 4) };
+            self.cursor.draw(dst, place.shift);
+            buf.flush_cpu_cache();
+            self.cursor_front = back;
+            self.cursor_drawn = Some(want);
+        }
+        Some((self.cursor_front, place.x, place.y))
+    }
+
+    /// Commits a pointer change that no guest frame has carried along.
+    fn poll_cursor(&mut self) {
+        if self.blanked
+            || self.front_fb == 0
+            || !self.cursor.is_due(std::time::Instant::now())
+            || self.flip_pending()
+        {
+            return;
+        }
+        let showing = !self.cursor_planes.is_empty()
+            && self.cursor.placement((self.width, self.height)).is_some();
+        if !showing && !self.cursor_on {
+            self.cursor.settle();
+            return;
+        }
+        let fb_id = self.front_fb;
+        if let Err(e) = self.wait().and_then(|()| self.commit_primary_atomic(fb_id, true)) {
+            base::warn!("kms-exynos: pointer update failed: {e:#}");
+            self.cursor.settle();
+        }
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        let soon = !self.blanked && (self.cursor.is_dirty() || self.redraw_pending);
+        std::time::Duration::from_millis(if soon { 4 } else { 50 })
+    }
+
+    fn commit_planes(
+        &mut self,
+        fb_id: u32,
+        want_fence: bool,
+        pointer: Option<(usize, i32, i32)>,
+    ) -> Result<Option<SafeDescriptor>> {
         let mut req = Request::default();
         // Clear any stale Android HWC partial-update damage rect on the CRTC so Exynos DPU
         // always sends the full 1080x2340 frame to the command-mode OLED panel.
@@ -1624,6 +1763,35 @@ impl ExynosDevice {
         if let Some((rot, _)) = self.primary.props.get("rotation") {
             req.add(self.primary.id, *rot, 1); // DRM_MODE_ROTATE_0
         }
+        match (pointer, self.cursor_planes.first(), self.cursor_bufs.as_ref()) {
+            (Some((idx, x, y)), Some(plane), Some(bufs)) => {
+                // It may also be one of old_planes: replace the "off" from above.
+                req.0.remove(&plane.id);
+                let size = kms_cursor::SIZE;
+                plane.set(
+                    &mut req,
+                    self.crtc_id,
+                    bufs[idx].fb_id,
+                    [0, 0, size, size],
+                    [x, y, size as i32, size as i32],
+                );
+                for (name, value) in [
+                    ("alpha", 65535),
+                    ("pixel blend mode", 0), // DRM_MODE_BLEND_PREMULTI, as guests draw pointers
+                    ("zpos", 1),
+                    ("rotation", 1), // DRM_MODE_ROTATE_0
+                ] {
+                    if let Some((prop, _)) = plane.props.get(name) {
+                        req.add(plane.id, *prop, value);
+                    }
+                }
+            }
+            (_, Some(plane), _) if self.cursor_on => {
+                req.0.remove(&plane.id);
+                plane.off(&mut req);
+            }
+            _ => {}
+        }
         let fence_prop = self.out_fence_prop.filter(|_| want_fence);
         // Standard OUT_FENCE_PTR points at an s32 the kernel fills with a sync_file fd.
         let mut out_fd: i32 = -1;
@@ -1639,6 +1807,12 @@ impl ExynosDevice {
         };
         result?;
         self.old_planes.clear();
+        self.cursor_on = pointer.is_some();
+        self.cursor.settle();
+        if self.cursor_on && !self.cursor_plane_works {
+            self.cursor_plane_works = true;
+            base::info!("kms-exynos: pointer shown on plane {}", self.cursor_planes[0].id);
+        }
         if fence_prop.is_some() {
             let fence = fence.context("exynos-drm did not return an out-fence")?;
             self.pending = Some(fence.try_clone()?);
@@ -1650,6 +1824,13 @@ impl ExynosDevice {
     fn enter_blank(&mut self) {
         self.blanked = true;
         let _ = self.wait();
+        // The CRTC is about to go: take the pointer's plane off it first.
+        if self.cursor_on {
+            let fb_id = self.front_fb;
+            if let Err(e) = self.commit_primary_atomic(fb_id, false) {
+                base::warn!("kms-exynos: hiding the pointer before blanking failed: {e:#}");
+            }
+        }
         // Disable CRTC via SETCRTC so exynos-drm runs panel_display_off_seq (true hardware sleep).
         let mut off = Crtc {
             id: self.crtc_id,
@@ -1784,6 +1965,8 @@ impl ExynosDevice {
             .commit_primary_atomic(imp.fb_id, true)
             .context("exynos atomic zero-copy flip")?;
         self.current_import = Some(imp);
+        self.cursor
+            .main_presented((self.width, self.height), std::time::Instant::now());
         self.dmabuf_frames += 1;
         self.frames += 1;
         if self.frames <= 3 {
@@ -1793,7 +1976,7 @@ impl ExynosDevice {
         Ok(fence)
     }
 
-    fn present_idx(&mut self, idx: usize) -> Result<()> {
+    fn present_idx(&mut self, idx: usize, guest_size: (u32, u32)) -> Result<()> {
         self.wait()?;
         self.bufs[idx].flush_cpu_cache();
         self.redraw_pending = false;
@@ -1803,6 +1986,8 @@ impl ExynosDevice {
         let _ = self.commit_primary_atomic(fb_id, true)
             .context("exynos atomic dumb-FB flip")?;
         self.front = idx;
+        self.cursor
+            .main_presented(guest_size, std::time::Instant::now());
         self.frames += 1;
         if self.frames <= 3 {
             panel_kick_backlight();
@@ -1823,6 +2008,7 @@ impl Drop for ExynosDevice {
             self.dmabuf_frames,
             self.frames.saturating_sub(self.dmabuf_frames)
         );
+        self.cursor.remove(std::time::Instant::now());
         // Take the guest's buffer off the plane with a commit before its framebuffer and handle go away.
         // A framebuffer that was still being scanned out when crosvm exited stayed pinned in exynos-drm
         // for good.
@@ -1842,6 +2028,9 @@ impl Drop for ExynosDevice {
         }
         let mut req = Request::default();
         self.primary.off(&mut req);
+        if let Some(plane) = self.cursor_planes.first().filter(|_| self.cursor_on) {
+            plane.off(&mut req);
+        }
         if let Err(e) = req.commit(&self.file, 0) {
             base::warn!("kms-exynos: plane-off commit before close failed: {e:#}");
         }
@@ -1849,6 +2038,9 @@ impl Drop for ExynosDevice {
         self.imports.clear();
         self.bufs[0].destroy(&self.file);
         self.bufs[1].destroy(&self.file);
+        for buf in self.cursor_bufs.iter_mut().flatten() {
+            buf.destroy(&self.file);
+        }
         if self.full_partial_blob != 0 {
             let mut db = DestroyBlob { blob_id: self.full_partial_blob };
             let _ = ioctl(&self.file, 0xbe, &mut db);
@@ -1875,7 +2067,9 @@ impl ExynosSurface {
             (d.width, d.height)
         };
         let needs_scale = !cursor && (width != dw || height != dh);
-        let staging = if needs_scale {
+        let staging = if cursor {
+            vec![0u8; (kms_cursor::SIZE * kms_cursor::SIZE * 4) as usize]
+        } else if needs_scale {
             vec![0u8; (width as usize) * (height as usize) * 4]
         } else {
             Vec::new()
@@ -1902,7 +2096,12 @@ impl ExynosSurface {
 impl GpuDisplaySurface for ExynosSurface {
     fn framebuffer(&mut self) -> Option<GpuDisplayFramebuffer> {
         if self.cursor {
-            return None;
+            return Some(GpuDisplayFramebuffer::new(
+                VolatileSlice::new(self.staging.as_mut_slice()),
+                kms_cursor::SIZE * 4,
+                4,
+                DRM_FORMAT_ARGB8888,
+            ));
         }
         let dev = self.device.borrow();
         if self.width == dev.width && self.height == dev.height {
@@ -1931,10 +2130,12 @@ impl GpuDisplaySurface for ExynosSurface {
     }
 
     fn flip(&mut self) {
+        let mut dev = self.device.borrow_mut();
         if self.cursor {
+            dev.cursor.set_image(&self.staging, std::time::Instant::now());
+            dev.poll_cursor();
             return;
         }
-        let mut dev = self.device.borrow_mut();
         let back = 1 - dev.front;
         if self.width != dev.width || self.height != dev.height {
             let sw = self.width as usize;
@@ -1967,7 +2168,7 @@ impl GpuDisplaySurface for ExynosSurface {
                 }
             }
         }
-        if let Err(e) = dev.present_idx(back) {
+        if let Err(e) = dev.present_idx(back, (self.width, self.height)) {
             base::error!("kms-exynos: dumb-FB present failed: {e:#}");
         }
     }
@@ -1996,12 +2197,42 @@ impl GpuDisplaySurface for ExynosSurface {
     fn take_flip_completion_fence(&mut self) -> Option<SafeDescriptor> {
         self.completion.take()
     }
+
+    fn set_position(&mut self, x: i32, y: i32) {
+        if self.cursor {
+            let mut dev = self.device.borrow_mut();
+            dev.cursor.set_position(x, y, std::time::Instant::now());
+        }
+    }
+
+    fn set_cursor_hotspot(&mut self, hot_x: u32, hot_y: u32) {
+        if self.cursor {
+            self.device.borrow_mut().cursor.set_hotspot(hot_x, hot_y);
+        }
+    }
+
+    fn set_cursor_visible(&mut self, visible: bool) {
+        if self.cursor {
+            let mut dev = self.device.borrow_mut();
+            dev.cursor.set_visible(visible, std::time::Instant::now());
+        }
+    }
+
+    /// The guest moved the pointer without changing its image.
+    fn commit(&mut self) -> GpuDisplayResult<()> {
+        if self.cursor {
+            self.device.borrow_mut().poll_cursor();
+        }
+        Ok(())
+    }
 }
 
 impl Drop for ExynosSurface {
     fn drop(&mut self) {
         let mut dev = self.device.borrow_mut();
         if self.cursor {
+            dev.cursor.remove(std::time::Instant::now());
+            dev.poll_cursor();
             dev.cursor_surface = false;
         } else {
             dev.main_surface = false;
@@ -2057,6 +2288,13 @@ impl DisplayT for DisplayKms {
             let mut exy = exy.borrow_mut();
             exy.poll_blank();
             exy.poll_redraw();
+            exy.poll_cursor();
+        }
+    }
+    fn exynos_poll_interval(&self) -> std::time::Duration {
+        match &self.backend {
+            KmsBackend::Exynos(exy) => exy.borrow().poll_interval(),
+            KmsBackend::Sde(_) => std::time::Duration::from_millis(50),
         }
     }
     fn create_surface(

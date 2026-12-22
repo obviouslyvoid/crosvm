@@ -35,6 +35,8 @@ mod gpu_display_android;
 mod gpu_display_android_stub;
 #[cfg(feature = "kms_display")]
 mod gpu_display_kms;
+#[cfg(feature = "kms_display")]
+mod kms_cursor;
 mod gpu_display_stub;
 #[cfg(feature = "vnc")]
 mod gpu_display_vnc;
@@ -653,6 +655,11 @@ trait DisplayT: AsRawDescriptor {
 
     /// Polls host-initiated screen blanking on the Exynos KMS path.
     fn poll_exynos_blank(&mut self) {}
+
+    /// How soon `poll_exynos_blank` wants to run again.
+    fn exynos_poll_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(50)
+    }
 
     /// Whether anything is currently positioned to see a frame pushed to this backend.
     ///
@@ -1288,6 +1295,11 @@ impl GpuDisplay {
     /// Polls host-initiated screen blanking on the Exynos KMS path.
     pub fn poll_exynos_blank(&mut self) {
         self.inner.poll_exynos_blank();
+    }
+
+    /// How soon `poll_exynos_blank` wants to run again.
+    pub fn exynos_poll_interval(&self) -> std::time::Duration {
+        self.inner.exynos_poll_interval()
     }
 
     /// Whether anything is currently positioned to see a frame. See `DisplayT::has_consumer`.
