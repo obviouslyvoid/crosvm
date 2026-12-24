@@ -416,9 +416,17 @@ impl VirtioPciDevice {
             // "other display controller" (0x0380). Windows only hands the boot
             // display over to a VGA-compatible adapter; with 0x0380 it keeps a
             // Basic Display adapter around as a second phantom monitor.
+            //
+            // With the static BAR (KVM on Exynos) it starts as "other" and becomes VGA when the
+            // firmware lets go of it: EDK2 asks the root bridge for legacy VGA ranges before it
+            // drives a VGA adapter, and there are none, so no logo or GRUB would be shown.
             DeviceType::Gpu => (
                 PciClassCode::DisplayController,
-                &PciDisplaySubclass::VgaCompatibleController as &dyn PciSubclass,
+                if std::env::var("CROSVM_PKVM_STATIC_BAR").as_deref() == Ok("1") {
+                    &PciDisplaySubclass::Other as &dyn PciSubclass
+                } else {
+                    &PciDisplaySubclass::VgaCompatibleController as &dyn PciSubclass
+                },
             ),
             DeviceType::Input => (
                 PciClassCode::InputDevice,
