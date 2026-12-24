@@ -14,3 +14,4 @@ pub mod uvc_backend;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod hid_sensor;
 mod virtual_transfer;
+pub mod wifi_backend;

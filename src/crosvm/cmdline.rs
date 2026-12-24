@@ -2663,6 +2663,19 @@ pub struct RunCommand {
     /// (EXPERIMENTAL/FOR DEBUGGING) Use VM firmware, but allow host access to guest memory
     pub unprotected_vm_with_firmware: Option<PathBuf>,
 
+    #[cfg(all(any(target_os = "android", target_os = "linux"), feature = "usb"))]
+    #[argh(option, arg_name = "control=PATH,tap-name=NAME[,mac=MAC]")]
+    #[serde(default)]
+    #[merge(strategy = overwrite_option)]
+    /// add an emulated USB Wi-Fi card. The guest lists and joins networks with its own driver.
+    /// Possible key values:
+    ///     control=PATH - Unix seqpacket socket of the process that
+    ///        controls the host's Wi-Fi radio.
+    ///     tap-name=NAME - TAP interface for the guest's traffic.
+    ///     mac=MAC - initial MAC address of the card.
+    /// Not compatible with sandboxing.
+    pub usb_wifi: Option<devices::usb::backend::wifi_backend::UsbWifiConfig>,
+
     #[cfg(all(target_os = "android", feature = "usb"))]
     #[argh(option, arg_name = "ID")]
     #[serde(default)]
@@ -4238,6 +4251,11 @@ impl TryFrom<RunCommand> for super::config::Config {
         cfg.stub_pci_devices = cmd.stub_pci_device;
 
         cfg.fdt_position = cmd.fdt_position;
+
+        #[cfg(all(any(target_os = "android", target_os = "linux"), feature = "usb"))]
+        if let Some(config) = cmd.usb_wifi {
+            devices::usb::backend::device_provider::set_usb_wifi(config);
+        }
 
         #[cfg(all(target_os = "android", feature = "usb"))]
         {

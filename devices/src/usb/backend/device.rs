@@ -34,6 +34,7 @@ use crate::usb::backend::fido_backend::fido_passthrough::FidoPassthroughDevice;
 use crate::usb::backend::fido_backend::transfer::FidoTransfer;
 use crate::usb::backend::hid_sensor::HidSensor;
 use crate::usb::backend::virtual_transfer::VirtualTransfer;
+use crate::usb::backend::wifi_backend::WifiDevice;
 use crate::usb::backend::host_backend::host_device::HostDevice;
 use crate::usb::backend::transfer::BackendTransfer;
 use crate::usb::backend::transfer::BackendTransferHandle;
@@ -65,11 +66,12 @@ pub enum BackendDeviceType {
     // Virtual UVC camera streaming a host camera (see uvc_backend)
     UvcDevice(UvcDevice),
     HidSensor(HidSensor),
+    WifiDevice(WifiDevice),
 }
 
 impl AsRawDescriptor for BackendDeviceType {
     fn as_raw_descriptor(&self) -> RawDescriptor {
-        multi_dispatch!(self, BackendDeviceType, HostDevice FidoDevice UvcDevice HidSensor, as_raw_descriptor)
+        multi_dispatch!(self, BackendDeviceType, HostDevice FidoDevice UvcDevice HidSensor WifiDevice, as_raw_descriptor)
     }
 }
 
@@ -81,7 +83,7 @@ impl BackendDevice for BackendDeviceType {
         multi_dispatch!(
             self,
             BackendDeviceType,
-            HostDevice FidoDevice UvcDevice HidSensor,
+            HostDevice FidoDevice UvcDevice HidSensor WifiDevice,
             submit_backend_transfer,
             transfer
         )
@@ -91,7 +93,7 @@ impl BackendDevice for BackendDeviceType {
         multi_dispatch!(
             self,
             BackendDeviceType,
-            HostDevice FidoDevice UvcDevice HidSensor,
+            HostDevice FidoDevice UvcDevice HidSensor WifiDevice,
             detach_event_handler,
             event_loop
         )
@@ -101,7 +103,7 @@ impl BackendDevice for BackendDeviceType {
         multi_dispatch!(
             self,
             BackendDeviceType,
-            HostDevice FidoDevice UvcDevice HidSensor,
+            HostDevice FidoDevice UvcDevice HidSensor WifiDevice,
             request_transfer_buffer,
             size
         )
@@ -116,7 +118,7 @@ impl BackendDevice for BackendDeviceType {
         multi_dispatch!(
             self,
             BackendDeviceType,
-            HostDevice FidoDevice UvcDevice HidSensor,
+            HostDevice FidoDevice UvcDevice HidSensor WifiDevice,
             build_bulk_transfer,
             ep_addr,
             transfer_buffer,
@@ -132,7 +134,7 @@ impl BackendDevice for BackendDeviceType {
         multi_dispatch!(
             self,
             BackendDeviceType,
-            HostDevice FidoDevice UvcDevice HidSensor,
+            HostDevice FidoDevice UvcDevice HidSensor WifiDevice,
             build_interrupt_transfer,
             ep_addr,
             transfer_buffer
@@ -148,7 +150,7 @@ impl BackendDevice for BackendDeviceType {
         multi_dispatch!(
             self,
             BackendDeviceType,
-            HostDevice FidoDevice UvcDevice HidSensor,
+            HostDevice FidoDevice UvcDevice HidSensor WifiDevice,
             build_isochronous_transfer,
             ep_addr,
             transfer_buffer,
@@ -160,20 +162,20 @@ impl BackendDevice for BackendDeviceType {
         multi_dispatch!(
             self,
             BackendDeviceType,
-            HostDevice FidoDevice UvcDevice HidSensor,
+            HostDevice FidoDevice UvcDevice HidSensor WifiDevice,
             get_control_transfer_state
         )
     }
 
     fn get_device_state(&mut self) -> Arc<RwLock<DeviceState>> {
-        multi_dispatch!(self, BackendDeviceType, HostDevice FidoDevice UvcDevice HidSensor, get_device_state)
+        multi_dispatch!(self, BackendDeviceType, HostDevice FidoDevice UvcDevice HidSensor WifiDevice, get_device_state)
     }
 
     fn get_active_config_descriptor(&mut self) -> Result<ConfigDescriptorTree> {
         multi_dispatch!(
             self,
             BackendDeviceType,
-            HostDevice FidoDevice UvcDevice HidSensor,
+            HostDevice FidoDevice UvcDevice HidSensor WifiDevice,
             get_active_config_descriptor
         )
     }
@@ -182,7 +184,7 @@ impl BackendDevice for BackendDeviceType {
         multi_dispatch!(
             self,
             BackendDeviceType,
-            HostDevice FidoDevice UvcDevice HidSensor,
+            HostDevice FidoDevice UvcDevice HidSensor WifiDevice,
             get_config_descriptor,
             config
         )
@@ -192,7 +194,7 @@ impl BackendDevice for BackendDeviceType {
         multi_dispatch!(
             self,
             BackendDeviceType,
-            HostDevice FidoDevice UvcDevice HidSensor,
+            HostDevice FidoDevice UvcDevice HidSensor WifiDevice,
             get_config_descriptor_by_index,
             config_index
         )
@@ -202,7 +204,7 @@ impl BackendDevice for BackendDeviceType {
         multi_dispatch!(
             self,
             BackendDeviceType,
-            HostDevice FidoDevice UvcDevice HidSensor,
+            HostDevice FidoDevice UvcDevice HidSensor WifiDevice,
             get_device_descriptor_tree
         )
     }
@@ -211,7 +213,7 @@ impl BackendDevice for BackendDeviceType {
         multi_dispatch!(
             self,
             BackendDeviceType,
-            HostDevice FidoDevice UvcDevice HidSensor,
+            HostDevice FidoDevice UvcDevice HidSensor WifiDevice,
             get_active_configuration
         )
     }
@@ -220,7 +222,7 @@ impl BackendDevice for BackendDeviceType {
         multi_dispatch!(
             self,
             BackendDeviceType,
-            HostDevice FidoDevice UvcDevice HidSensor,
+            HostDevice FidoDevice UvcDevice HidSensor WifiDevice,
             set_active_configuration,
             config
         )
@@ -230,7 +232,7 @@ impl BackendDevice for BackendDeviceType {
         multi_dispatch!(
             self,
             BackendDeviceType,
-            HostDevice FidoDevice UvcDevice HidSensor,
+            HostDevice FidoDevice UvcDevice HidSensor WifiDevice,
             clear_feature,
             value,
             index
@@ -241,7 +243,7 @@ impl BackendDevice for BackendDeviceType {
         multi_dispatch!(
             self,
             BackendDeviceType,
-            HostDevice FidoDevice UvcDevice HidSensor,
+            HostDevice FidoDevice UvcDevice HidSensor WifiDevice,
             create_endpoints,
             config_descriptor
         )
@@ -250,34 +252,34 @@ impl BackendDevice for BackendDeviceType {
 
 impl XhciBackendDevice for BackendDeviceType {
     fn get_backend_type(&self) -> BackendType {
-        multi_dispatch!(self, BackendDeviceType, HostDevice FidoDevice UvcDevice HidSensor, get_backend_type)
+        multi_dispatch!(self, BackendDeviceType, HostDevice FidoDevice UvcDevice HidSensor WifiDevice, get_backend_type)
     }
 
     fn get_vid(&self) -> u16 {
-        multi_dispatch!(self, BackendDeviceType, HostDevice FidoDevice UvcDevice HidSensor, get_vid)
+        multi_dispatch!(self, BackendDeviceType, HostDevice FidoDevice UvcDevice HidSensor WifiDevice, get_vid)
     }
 
     fn get_pid(&self) -> u16 {
-        multi_dispatch!(self, BackendDeviceType, HostDevice FidoDevice UvcDevice HidSensor, get_pid)
+        multi_dispatch!(self, BackendDeviceType, HostDevice FidoDevice UvcDevice HidSensor WifiDevice, get_pid)
     }
 
     fn set_address(&mut self, address: UsbDeviceAddress) {
-        multi_dispatch!(self, BackendDeviceType, HostDevice FidoDevice UvcDevice HidSensor, set_address, address)
+        multi_dispatch!(self, BackendDeviceType, HostDevice FidoDevice UvcDevice HidSensor WifiDevice, set_address, address)
     }
 
     fn reset(&mut self) -> Result<()> {
-        multi_dispatch!(self, BackendDeviceType, HostDevice FidoDevice UvcDevice HidSensor, reset)
+        multi_dispatch!(self, BackendDeviceType, HostDevice FidoDevice UvcDevice HidSensor WifiDevice, reset)
     }
 
     fn get_speed(&self) -> Option<DeviceSpeed> {
-        multi_dispatch!(self, BackendDeviceType, HostDevice FidoDevice UvcDevice HidSensor, get_speed)
+        multi_dispatch!(self, BackendDeviceType, HostDevice FidoDevice UvcDevice HidSensor WifiDevice, get_speed)
     }
 
     fn alloc_streams(&self, ep: u8, num_streams: u16) -> Result<()> {
         multi_dispatch!(
             self,
             BackendDeviceType,
-            HostDevice FidoDevice UvcDevice HidSensor,
+            HostDevice FidoDevice UvcDevice HidSensor WifiDevice,
             alloc_streams,
             ep,
             num_streams
@@ -285,11 +287,11 @@ impl XhciBackendDevice for BackendDeviceType {
     }
 
     fn free_streams(&self, ep: u8) -> Result<()> {
-        multi_dispatch!(self, BackendDeviceType, HostDevice FidoDevice UvcDevice HidSensor, free_streams, ep)
+        multi_dispatch!(self, BackendDeviceType, HostDevice FidoDevice UvcDevice HidSensor WifiDevice, free_streams, ep)
     }
 
     fn stop(&mut self) {
-        multi_dispatch!(self, BackendDeviceType, HostDevice FidoDevice UvcDevice HidSensor, stop)
+        multi_dispatch!(self, BackendDeviceType, HostDevice FidoDevice UvcDevice HidSensor WifiDevice, stop)
     }
 }
 
@@ -483,6 +485,26 @@ impl BackendDeviceType {
                                 }
                             }
                         }
+                        BackendDeviceType::WifiDevice(wifi_device) => {
+                            match wifi_device
+                                .get_config_descriptor_by_index(control_request_setup.value as u8)
+                            {
+                                Ok(descriptor_tree) => {
+                                    let device_descriptor =
+                                        wifi_device.get_device_descriptor_tree()?;
+                                    let offset = descriptor_tree.offset();
+                                    let data = device_descriptor.raw()
+                                        [offset..offset + descriptor_tree.wTotalLength as usize]
+                                        .to_vec();
+                                    let bytes = buffer.write(&data).map_err(Error::WriteBuffer)?;
+                                    (TransferStatus::Completed, bytes as u32)
+                                }
+                                Err(e) => {
+                                    error!("get wifi descriptor error: {}", e);
+                                    (TransferStatus::Stalled, 0)
+                                }
+                            }
+                        }
                     }
                 } else {
                     return Ok(false);
@@ -549,7 +571,7 @@ impl BackendDeviceType {
                 0,
                 TransferBuffer::Vector(control_buffer),
             )),
-            BackendDeviceType::HidSensor(_) => BackendTransferType::VirtualDevice(
+            BackendDeviceType::HidSensor(_) | BackendDeviceType::WifiDevice(_) => BackendTransferType::VirtualDevice(
                 VirtualTransfer::new(0, TransferBuffer::Vector(control_buffer)),
             ),
         };
@@ -780,6 +802,13 @@ impl BackendDeviceType {
 
         if need_set_config {
             self.set_active_configuration(config)?;
+        }
+
+        // Configuration 0 returns the device to the address state, where it only has its control
+        // endpoint (USB 2.0 9.4.7). Linux does this when it re-reads a device without a driver.
+        if config == 0 && !matches!(self, BackendDeviceType::HostDevice(_)) {
+            self.get_device_state().write().unwrap().endpoints.clear();
+            return Ok(TransferStatus::Completed);
         }
 
         let config_descriptor = self.get_config_descriptor(config)?;

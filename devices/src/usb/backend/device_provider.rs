@@ -5,7 +5,10 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::mem;
+use std::sync::atomic::AtomicU8;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::thread;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -22,12 +25,15 @@ use vm_control::UsbControlResult;
 use vm_control::USB_CONTROL_MAX_PORTS;
 
 use crate::usb::backend::device::BackendDevice;
+use crate::usb::backend::device::BackendDeviceType;
 use crate::usb::backend::device::DeviceState;
 use crate::usb::backend::error::Error;
 use crate::usb::backend::error::Result;
 use crate::usb::backend::fido_backend::fido_provider::attach_security_key;
 use crate::usb::backend::host_backend::host_backend_device_provider::attach_host_backend_device;
 use crate::usb::backend::uvc_backend;
+use crate::usb::backend::wifi_backend::UsbWifiConfig;
+use crate::usb::backend::wifi_backend::WifiDevice;
 use crate::usb::xhci::usb_hub::UsbHub;
 use crate::usb::xhci::xhci_backend_device::XhciBackendDevice;
 use crate::usb::xhci::xhci_backend_device_provider::XhciBackendDeviceProvider;
@@ -37,6 +43,8 @@ use crate::utils::EventLoop;
 use crate::utils::FailHandle;
 
 const SOCKET_TIMEOUT_MS: u64 = 2000;
+const WIFI_UNPLUG_DELAY: Duration = Duration::from_secs(1);
+const WIFI_REPLUG_DELAY: Duration = Duration::from_millis(500);
 
 /// Device provider is an xhci backend device provider that provides generic semantics to handle
 /// various types of backend devices and connects them to the xhci layer.
@@ -98,6 +106,11 @@ impl DeviceProvider {
                 #[cfg(target_os = "android")]
                 if std::env::var_os("DROIDVM_HID_SENSOR").as_deref() == Some(std::ffi::OsStr::new("1")) {
                     inner.attach_accelerometer();
+                }
+                if let Some(config) = USB_WIFI.get() {
+                    if let Err(e) = inner.attach_wifi(config) {
+                        error!("failed to attach the virtual Wi-Fi card: {e:#}");
+                    }
                 }
                 *self = DeviceProvider::Started { inner };
                 Ok(())
@@ -195,7 +208,6 @@ impl ProviderInner {
 
     #[cfg(target_os = "android")]
     fn attach_accelerometer(&self) {
-        use crate::usb::backend::device::BackendDeviceType;
         use crate::usb::backend::hid_sensor::HidSensor;
 
         let state = DeviceState::new(self.fail_handle.clone(), self.job_queue.clone());
@@ -209,6 +221,48 @@ impl ProviderInner {
             }
             Err(error) => base::warn!("usb: Android accelerometer unavailable: {error}"),
         }
+    }
+
+    fn attach_wifi(&self, config: &UsbWifiConfig) -> anyhow::Result<()> {
+        let state = DeviceState::new(self.fail_handle.clone(), self.job_queue.clone());
+        let card = WifiDevice::new(state, config)
+            .with_context(|| format!("cannot use TAP interface {}", config.tap_name))?;
+        let device = Arc::new(Mutex::new(BackendDeviceType::WifiDevice(card)));
+        let port = self.usb_hub.connect_backend(device.clone())?;
+        info!("usb: virtual Wi-Fi card on port {port}");
+
+        let hub = Arc::downgrade(&self.usb_hub);
+        let weak = Arc::downgrade(&device);
+        let port = Arc::new(AtomicU8::new(port));
+        if let BackendDeviceType::WifiDevice(card) = &*device.lock() {
+            card.set_replug(move || {
+                let (hub, weak, port) = (hub.clone(), weak.clone(), port.clone());
+                // The driver has to finish its probe before the card goes away, and must notice
+                // that it went away before it comes back.
+                let replug = move || {
+                    thread::sleep(WIFI_UNPLUG_DELAY);
+                    let (Some(hub), Some(device)) = (hub.upgrade(), weak.upgrade()) else {
+                        return;
+                    };
+                    if let Err(e) = hub.disconnect_port(port.load(Ordering::SeqCst)) {
+                        error!("usb: cannot unplug the virtual Wi-Fi card: {e}");
+                        return;
+                    }
+                    thread::sleep(WIFI_REPLUG_DELAY);
+                    match hub.connect_backend(device) {
+                        Ok(new_port) => port.store(new_port, Ordering::SeqCst),
+                        Err(e) => error!("usb: cannot replug the virtual Wi-Fi card: {e}"),
+                    }
+                };
+                if let Err(e) = thread::Builder::new()
+                    .name("usb_wifi_replug".to_owned())
+                    .spawn(replug)
+                {
+                    error!("usb: cannot replug the virtual Wi-Fi card: {e}");
+                }
+            });
+        }
+        Ok(())
     }
 
     fn handle_attach_device(&self, usb_file: File) -> UsbControlResult {
@@ -375,6 +429,14 @@ static UVC_CAMERAS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new(
 /// Records the cameras the VM asked for.
 pub fn set_uvc_cameras(cameras: Vec<String>) {
     let _ = UVC_CAMERAS.set(cameras);
+}
+
+/// The Wi-Fi card requested on the command line. Written once before the VM starts.
+static USB_WIFI: std::sync::OnceLock<UsbWifiConfig> = std::sync::OnceLock::new();
+
+/// Records the Wi-Fi card the VM asked for.
+pub fn set_usb_wifi(config: UsbWifiConfig) {
+    let _ = USB_WIFI.set(config);
 }
 
 /// Host camera indexes to expose, strictly opt-in via `--uvc-camera`.
