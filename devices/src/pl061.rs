@@ -53,6 +53,9 @@ pub const GPIO_PIN_POWER_BUTTON: u32 = 3;
 /// GPIO line used as the virtual sleep button.
 pub const GPIO_PIN_SLEEP_BUTTON: u32 = 4;
 
+/// GPIO line that is high while the host's charger is connected.
+pub const GPIO_PIN_CHARGER: u32 = 5;
+
 /// Size of the PL061 MMIO register window.
 pub const PL061_MMIO_SIZE: u64 = 0x1000;
 
@@ -332,6 +335,15 @@ impl Pl061 {
             sleep_press,
             _worker: worker,
         })
+    }
+}
+
+impl Pl061 {
+    /// Returns a function that drives input line `pin` from outside the device.
+    pub fn input_line(&self, pin: u32) -> anyhow::Result<impl Fn(bool) + Send> {
+        let regs = self.regs.clone();
+        let irq = self.irq.try_clone().context("failed to clone irq event")?;
+        Ok(move |level| regs.lock().set_pin(pin, level, &irq))
     }
 }
 

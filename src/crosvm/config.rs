@@ -916,6 +916,9 @@ pub fn invalid_value_err<T: AsRef<str>, S: ToString>(value: T, expected: S) -> S
 pub struct BatteryConfig {
     #[serde(rename = "type", default)]
     pub type_: BatteryType,
+    /// Also present the battery as a Smart Battery on an I2C bus.
+    #[serde(default)]
+    pub sbs: bool,
 }
 
 /// Pre-allocated GPU pool sizes (MB). Every one of these is a boot-blessed region -- SHARE'd once,
@@ -2791,6 +2794,14 @@ mod tests {
     fn parse_battery_valid_no_type() {
         let bat_config: BatteryConfig = from_key_values("").unwrap();
         assert_eq!(bat_config.type_, BatteryType::Goldfish);
+    }
+
+    #[test]
+    fn parse_battery_sbs() {
+        let bat_config: BatteryConfig = from_key_values("type=goldfish,sbs").unwrap();
+        assert_eq!(bat_config.type_, BatteryType::Goldfish);
+        assert!(bat_config.sbs);
+        assert!(!from_key_values::<BatteryConfig>("type=goldfish").unwrap().sbs);
     }
 
     #[test]

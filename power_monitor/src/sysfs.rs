@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! A power-monitor backend that reads the host's `/sys/class/power_supply`, for a goldfish battery
+//! A power-monitor backend that reads the host's `/sys/class/power_supply`, for a battery device
 //! on a host with no ChromeOS powerd (an Android phone, or a plain Linux box). Generic: it uses
 //! only the standard Linux power_supply sysfs class, nothing device- or guest-specific. The monitor
 //! re-reads on a periodic timer; the kernel's power_supply uevents would be lower latency, but a
@@ -43,18 +43,19 @@ fn read_i64(dir: &Path, name: &str) -> Option<i64> {
 }
 
 /// The system battery (the first supply of type "Battery" that is not a peripheral's own, so a
-/// stylus or headset battery is skipped) and every mains/USB/wireless supply, whose `online` tells
+/// stylus or headset battery is skipped, with the name "battery" preferred: it is what Android
+/// phones call theirs, and directory order is arbitrary) and every mains/USB/wireless supply, whose `online` tells
 /// whether external power is attached.
-fn find_supplies() -> (Option<PathBuf>, Vec<PathBuf>) {
-    let mut battery = None;
+fn find_supplies(root: &Path) -> (Option<PathBuf>, Vec<PathBuf>) {
+    let mut battery: Option<PathBuf> = None;
     let mut external = Vec::new();
-    if let Ok(entries) = fs::read_dir(SYSFS_POWER_SUPPLY) {
+    if let Ok(entries) = fs::read_dir(root) {
         for entry in entries.flatten() {
             let dir = entry.path();
             match read_trimmed(&dir.join("type")).unwrap_or_default().as_str() {
                 "Battery" => {
                     let scope = read_trimmed(&dir.join("scope")).unwrap_or_default();
-                    if battery.is_none() && scope != "Device" {
+                    if scope != "Device" && (battery.is_none() || dir.ends_with("battery")) {
                         battery = Some(dir);
                     }
                 }
@@ -68,26 +69,36 @@ fn find_supplies() -> (Option<PathBuf>, Vec<PathBuf>) {
     (battery, external)
 }
 
-fn read_power_data(battery: &Option<PathBuf>, external: &[PathBuf]) -> PowerData {
+/// `None` when there is a battery but its charge level cannot be read right now: reporting a made-up
+/// level instead (0 % above all) could make the guest shut itself down.
+fn read_power_data(battery: &Option<PathBuf>, external: &[PathBuf]) -> Option<PowerData> {
     let ac_online = external
         .iter()
         .any(|dir| read_u32(dir, "online") == Some(1));
-    let battery = battery.as_ref().and_then(|dir| {
-        if read_u32(dir, "present") == Some(0) {
-            return None;
-        }
+    let Some(dir) = battery
+        .as_ref()
+        .filter(|dir| read_u32(dir, "present") != Some(0))
+    else {
+        return Some(PowerData {
+            ac_online,
+            battery: None,
+        });
+    };
+    let percent = read_u32(dir, "capacity")?.min(100);
+    let battery = {
         let status = match read_trimmed(&dir.join("status"))
             .unwrap_or_default()
             .as_str()
         {
             "Charging" => BatteryStatus::Charging,
             "Discharging" => BatteryStatus::Discharging,
-            "Not charging" | "Full" => BatteryStatus::NotCharging,
+            "Not charging" => BatteryStatus::NotCharging,
+            "Full" => BatteryStatus::Full,
             _ => BatteryStatus::Unknown,
         };
         Some(BatteryData {
             status,
-            percent: read_u32(dir, "capacity").unwrap_or(0).min(100),
+            percent,
             // sysfs reports microvolts and microamps, the units PowerData wants.
             voltage: read_u32(dir, "voltage_now").unwrap_or(0),
             // current_now is signed (negative while discharging) but PowerData::current is
@@ -105,9 +116,11 @@ fn read_power_data(battery: &Option<PathBuf>, external: &[PathBuf]) -> PowerData
             charge_full: read_u32(dir, "charge_full")
                 .or_else(|| read_u32(dir, "charge_full_design"))
                 .unwrap_or(0),
+            temperature: read_i64(dir, "temp").and_then(|t| i32::try_from(t).ok()),
+            cycle_count: read_u32(dir, "cycle_count").unwrap_or(0),
         })
-    });
-    PowerData { ac_online, battery }
+    };
+    Some(PowerData { ac_online, battery })
 }
 
 /// One-shot reader for the battery device's initial value.
@@ -119,7 +132,7 @@ pub struct SysfsClient {
 
 impl SysfsClient {
     pub fn connect() -> std::result::Result<Box<dyn PowerClient>, Box<dyn Error>> {
-        let (battery, external) = find_supplies();
+        let (battery, external) = find_supplies(Path::new(SYSFS_POWER_SUPPLY));
         Ok(Box::new(SysfsClient {
             battery,
             external,
@@ -131,7 +144,8 @@ impl SysfsClient {
 impl PowerClient for SysfsClient {
     fn get_power_data(&mut self) -> std::result::Result<PowerData, Box<dyn Error>> {
         self.last_request = Some(SystemTime::now());
-        Ok(read_power_data(&self.battery, &self.external))
+        read_power_data(&self.battery, &self.external)
+            .ok_or_else(|| "the battery's charge level cannot be read".into())
     }
 
     fn last_request_timestamp(&self) -> Option<SystemTime> {
@@ -151,7 +165,7 @@ impl SysfsMonitor {
     pub fn connect() -> std::result::Result<Box<dyn PowerMonitor>, Box<dyn Error>> {
         let mut timer = Timer::new()?;
         timer.reset_repeating(POLL_INTERVAL)?;
-        let (battery, external) = find_supplies();
+        let (battery, external) = find_supplies(Path::new(SYSFS_POWER_SUPPLY));
         Ok(Box::new(SysfsMonitor {
             timer,
             battery,
@@ -165,10 +179,10 @@ impl PowerMonitor for SysfsMonitor {
         // Consume the expired timer so its fd stops signalling, then re-scan (a supply can appear
         // or vanish) and read.
         self.timer.mark_waited()?;
-        let (battery, external) = find_supplies();
+        let (battery, external) = find_supplies(Path::new(SYSFS_POWER_SUPPLY));
         self.battery = battery;
         self.external = external;
-        Ok(Some(read_power_data(&self.battery, &self.external)))
+        Ok(read_power_data(&self.battery, &self.external))
     }
 }
 
@@ -181,5 +195,73 @@ impl AsRawDescriptor for SysfsMonitor {
 impl ReadNotifier for SysfsMonitor {
     fn get_read_notifier(&self) -> &dyn AsRawDescriptor {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn supply(root: &Path, name: &str, files: &[(&str, &str)]) {
+        let dir = root.join(name);
+        fs::create_dir(&dir).unwrap();
+        for (file, value) in files {
+            fs::write(dir.join(file), format!("{value}\n")).unwrap();
+        }
+    }
+
+    #[test]
+    fn reads_the_phone_battery() {
+        let root = tempfile::tempdir().unwrap();
+        supply(root.path(), "a-fuelgauge", &[("type", "Battery")]);
+        supply(
+            root.path(),
+            "stylus",
+            &[("type", "Battery"), ("scope", "Device")],
+        );
+        supply(root.path(), "usb", &[("type", "USB"), ("online", "1")]);
+        supply(
+            root.path(),
+            "battery",
+            &[
+                ("type", "Battery"),
+                ("present", "1"),
+                ("status", "Full"),
+                ("capacity", "99"),
+                ("current_now", "-5468"),
+                ("temp", "-15"),
+            ],
+        );
+        let (battery, external) = find_supplies(root.path());
+        assert!(battery.as_ref().unwrap().ends_with("battery"));
+        let data = read_power_data(&battery, &external).unwrap();
+        assert!(data.ac_online);
+        let data = data.battery.unwrap();
+        assert!(matches!(data.status, BatteryStatus::Full));
+        assert_eq!(data.percent, 99);
+        assert_eq!(data.current, 5468);
+        assert_eq!(data.temperature, Some(-15));
+    }
+
+    #[test]
+    fn an_unreadable_level_is_not_an_empty_battery() {
+        let root = tempfile::tempdir().unwrap();
+        supply(
+            root.path(),
+            "battery",
+            &[("type", "Battery"), ("status", "Discharging")],
+        );
+        let (battery, external) = find_supplies(root.path());
+        assert!(read_power_data(&battery, &external).is_none());
+    }
+
+    #[test]
+    fn a_host_without_a_battery() {
+        let root = tempfile::tempdir().unwrap();
+        let (battery, external) = find_supplies(root.path());
+        assert!(read_power_data(&battery, &external)
+            .unwrap()
+            .battery
+            .is_none());
     }
 }

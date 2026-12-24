@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use acpi_tables::aml::Aml;
@@ -25,6 +26,60 @@ use sync::Mutex;
 
 use crate::DeviceRegistrationError;
 
+/// Where the battery devices get the state of the host's battery and charger from.
+fn host_power_source() -> (
+    Box<dyn power_monitor::CreatePowerMonitorFn>,
+    Box<dyn power_monitor::CreatePowerClientFn>,
+) {
+    #[cfg(feature = "power-monitor-powerd")]
+    return (
+        Box::new(power_monitor::powerd::monitor::DBusMonitor::connect),
+        Box::new(power_monitor::powerd::client::DBusClient::connect),
+    );
+
+    // Without ChromeOS powerd, read the host's /sys/class/power_supply (an Android phone, or a
+    // plain Linux host). Generic: the standard power_supply class, nothing guest-specific. crosvm
+    // runs the battery device in the VMM process when sandboxing is off, so it can read /sys.
+    #[cfg(not(feature = "power-monitor-powerd"))]
+    return (
+        Box::new(power_monitor::sysfs::SysfsMonitor::connect),
+        Box::new(power_monitor::sysfs::SysfsClient::connect),
+    );
+}
+
+/// Adds the host's battery as a Smart Battery on an I2C controller at `mmio_base`. Returns a flag
+/// that is set once the guest reads it.
+pub fn add_sbs_battery(
+    mmio_bus: &Bus,
+    irq_chip: &mut dyn IrqChip,
+    irq_num: u32,
+    mmio_base: u64,
+    charger_changed: devices::i2c_battery::ChargerChanged,
+) -> Result<Arc<AtomicBool>, DeviceRegistrationError> {
+    let (create_monitor, create_client) = host_power_source();
+    let irq_evt = devices::IrqEdgeEvent::new().map_err(DeviceRegistrationError::EventCreate)?;
+    let battery = devices::I2cBattery::new(
+        irq_evt
+            .try_clone()
+            .map_err(DeviceRegistrationError::EventClone)?,
+        &*create_client,
+        create_monitor,
+        charger_changed,
+    );
+    let in_use = battery.in_use();
+    irq_chip
+        .register_edge_irq_event(irq_num, &irq_evt, IrqEventSource::from_device(&battery))
+        .map_err(DeviceRegistrationError::RegisterIrqfd)?;
+    mmio_bus
+        .insert(
+            Arc::new(Mutex::new(battery)),
+            mmio_base,
+            devices::i2c_battery::I2C_BATTERY_MMIO_SIZE,
+        )
+        .map_err(DeviceRegistrationError::MmioInsert)?;
+    Ok(in_use)
+}
+
 /// Adds goldfish battery and returns the platform needed resources including
 /// its AML data and mmio base address
 ///
@@ -44,6 +99,8 @@ pub fn add_goldfish_battery(
     irq_num: u32,
     fixed_mmio_base: Option<u64>,
     resources: &mut SystemAllocator,
+    // Set while the guest uses another battery device of the VM instead of this one.
+    superseded: Option<Arc<AtomicBool>>,
     #[cfg(feature = "swap")] swap_controller: &mut Option<swap::SwapController>,
 ) -> Result<(Tube, u64), DeviceRegistrationError> {
     // An architecture that places the battery itself (aarch64: outside the PCI window) gives its
@@ -66,40 +123,24 @@ pub fn add_goldfish_battery(
     let (control_tube, response_tube) =
         Tube::pair().map_err(DeviceRegistrationError::CreateTube)?;
 
-    #[cfg(feature = "power-monitor-powerd")]
-    let (create_monitor, create_client) = (
-        Some(
-            Box::new(power_monitor::powerd::monitor::DBusMonitor::connect)
-                as Box<dyn power_monitor::CreatePowerMonitorFn>,
-        ),
-        Some(Box::new(power_monitor::powerd::client::DBusClient::connect)
-            as Box<dyn power_monitor::CreatePowerClientFn>),
-    );
-
-    // Without ChromeOS powerd, read the host's /sys/class/power_supply (an Android phone, or a
-    // plain Linux host). Generic: the standard power_supply class, nothing guest-specific. crosvm
-    // runs the battery device in the VMM process when sandboxing is off, so it can read /sys.
-    #[cfg(not(feature = "power-monitor-powerd"))]
-    let (create_monitor, create_client) = (
-        Some(Box::new(power_monitor::sysfs::SysfsMonitor::connect)
-            as Box<dyn power_monitor::CreatePowerMonitorFn>),
-        Some(Box::new(power_monitor::sysfs::SysfsClient::connect)
-            as Box<dyn power_monitor::CreatePowerClientFn>),
-    );
+    let (create_monitor, create_client) = host_power_source();
 
     let irq_evt = devices::IrqLevelEvent::new().map_err(DeviceRegistrationError::EventCreate)?;
 
-    let goldfish_bat = devices::GoldfishBattery::new(
+    let mut goldfish_bat = devices::GoldfishBattery::new(
         mmio_base,
         irq_num,
         irq_evt
             .try_clone()
             .map_err(DeviceRegistrationError::EventClone)?,
         response_tube,
-        create_monitor,
-        create_client,
+        Some(create_monitor),
+        Some(create_client),
     )
     .map_err(DeviceRegistrationError::RegisterBattery)?;
+    if let Some(superseded) = superseded {
+        goldfish_bat.set_superseded_by(superseded);
+    }
     goldfish_bat.to_aml_bytes(amls);
 
     irq_chip

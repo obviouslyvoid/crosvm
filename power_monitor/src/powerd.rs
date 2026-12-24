@@ -56,6 +56,8 @@ impl From<PowerSupplyProperties> for PowerData {
                 charge_full,
                 charge_full_design: (props.battery_charge_full_design() * 1_000_000f64).round() as u32,
                 voltage_design: 0,
+                temperature: None,
+                cycle_count: 0,
             })
         } else {
             None

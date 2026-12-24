@@ -41,6 +41,10 @@ pub struct BatteryData {
     /// Design charge in uAh and nominal voltage in uV. Zero means unknown.
     pub charge_full_design: u32,
     pub voltage_design: u32,
+    /// Battery temperature in tenths of a degree Celsius, if the host reports one.
+    pub temperature: Option<i32>,
+    /// Charge cycles so far. Zero means unknown.
+    pub cycle_count: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -49,6 +53,7 @@ pub enum BatteryStatus {
     Charging,
     Discharging,
     NotCharging,
+    Full,
 }
 
 pub trait CreatePowerMonitorFn:

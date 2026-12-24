@@ -198,6 +198,10 @@ const AARCH64_BAT_IRQ: u32 = 3;
 // answered. Its address no longer moves with the PCI devices a VM has either.
 const AARCH64_BAT_MMIO_ADDR: u64 = 0x8000;
 
+// The same battery on an I2C controller (--battery sbs), in the page after the TPM's. Its interrupt
+// comes from the dynamic pool.
+const AARCH64_I2C_BATTERY_ADDR: u64 = 0xa000;
+
 // Place the virtual watchdog device at page 3
 const AARCH64_VMWDT_ADDR: u64 = 0x3000;
 // The virtual watchdog device gets one 4k page
@@ -2009,6 +2013,34 @@ impl arch::LinuxArch for AArch64 {
             });
         }
 
+        let i2c_battery_irq = if components.sbs_battery {
+            let irq = system_allocator.allocate_irq();
+            if irq.is_none() {
+                // Not worth failing the VM for.
+                base::warn!("no interrupt left for the I2C battery, leaving it out");
+            }
+            irq
+        } else {
+            None
+        };
+        let i2c_battery = if let Some(irq) = i2c_battery_irq {
+            let charger_line = pm
+                .lock()
+                .input_line(devices::pl061::GPIO_PIN_CHARGER)
+                .map_err(Error::CreatePl061Device)?;
+            let in_use = arch::sys::linux::add_sbs_battery(
+                &mmio_bus,
+                irq_chip.as_irq_chip_mut(),
+                irq,
+                AARCH64_I2C_BATTERY_ADDR,
+                Box::new(charger_line),
+            )
+            .map_err(Error::CreateBatDevices)?;
+            Some((irq, in_use))
+        } else {
+            None
+        };
+
         let (bat_control, bat_mmio_base_and_irq) = match bat_type {
             Some(BatteryType::Goldfish) => {
                 let bat_irq = AARCH64_BAT_IRQ;
@@ -2023,6 +2055,7 @@ impl arch::LinuxArch for AArch64 {
                     bat_irq,
                     Some(AARCH64_BAT_MMIO_ADDR),
                     system_allocator,
+                    i2c_battery.as_ref().map(|(_, in_use)| in_use.clone()),
                     #[cfg(feature = "swap")]
                     swap_controller,
                 )
@@ -2342,6 +2375,7 @@ impl arch::LinuxArch for AArch64 {
             tpm_crb_enabled,
             drm2kgsl_resv,
             bat_mmio_base_and_irq,
+            i2c_battery.map(|(irq, _)| (AARCH64_I2C_BATTERY_ADDR, irq)),
             vmwdt_cfg,
             components.simplefb.as_ref().map(|sfb| {
                 let stride = arch::simplefb_stride(sfb.width, &sfb.format);

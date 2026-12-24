@@ -22,7 +22,10 @@ use cros_fdt::Fdt;
 use cros_fdt::Result;
 // This is a Battery related constant
 use devices::bat::GOLDFISHBAT_MMIO_LEN;
+use devices::i2c_battery::I2C_BATTERY_MMIO_SIZE;
+use devices::i2c_battery::SBS_BATTERY_ADDR;
 use devices::pl030::PL030_AMBA_ID;
+use devices::pl061::GPIO_PIN_CHARGER;
 use devices::pl061::GPIO_PIN_POWER_BUTTON;
 use devices::pl061::GPIO_PIN_SLEEP_BUTTON;
 use devices::pl061::PL061_AMBA_ID;
@@ -953,6 +956,36 @@ fn create_battery_node(fdt: &mut Fdt, mmio_base: u64, irq: u32) -> Result<()> {
     Ok(())
 }
 
+/// Create the device tree nodes for the battery on an I2C controller, and for the charger, whose
+/// state is a line of the PL061.
+///
+/// The two are not linked with `power-supplies`: the battery would then wait for a charger driver
+/// that the guest may not have.
+fn create_i2c_battery_nodes(fdt: &mut Fdt, mmio_base: u64, irq: u32) -> Result<()> {
+    let i2c_node = fdt.root_mut().subnode_mut(&format!("i2c@{mmio_base:x}"))?;
+    i2c_node.set_prop("compatible", "snps,designware-i2c")?;
+    i2c_node.set_prop("reg", &[mmio_base, I2C_BATTERY_MMIO_SIZE])?;
+    // An edge, sent by the device model for every status bit that becomes set.
+    i2c_node.set_prop(
+        "interrupts",
+        &[GIC_FDT_IRQ_TYPE_SPI, irq, IRQ_TYPE_EDGE_RISING],
+    )?;
+    i2c_node.set_prop("clocks", PCLK_PHANDLE)?;
+    i2c_node.set_prop("clock-frequency", 100_000u32)?;
+    i2c_node.set_prop("#address-cells", 1u32)?;
+    i2c_node.set_prop("#size-cells", 0u32)?;
+    let battery_node = i2c_node.subnode_mut(&format!("battery@{SBS_BATTERY_ADDR:x}"))?;
+    battery_node.set_prop("compatible", "sbs,sbs-battery")?;
+    battery_node.set_prop("reg", SBS_BATTERY_ADDR)?;
+
+    // The node's name is what the guest calls the supply.
+    let charger_node = fdt.root_mut().subnode_mut("charger")?;
+    charger_node.set_prop("compatible", "gpio-charger")?;
+    charger_node.set_prop("charger-type", "mains")?;
+    charger_node.set_prop("gpios", &[PHANDLE_GPIO, GPIO_PIN_CHARGER, 0])?;
+    Ok(())
+}
+
 fn create_tpm_crb_node(fdt: &mut Fdt, shared_buf: Option<(u64, u64)>) -> Result<()> {
     let name = format!("tpm-crb@{:x}", AARCH64_TPM_CRB_ADDR);
     let reg = [AARCH64_TPM_CRB_ADDR, AARCH64_TPM_CRB_SIZE];
@@ -1078,6 +1111,7 @@ fn add_symbols_entry(fdt: &mut Fdt, symbol: &str, path: &str) -> Result<()> {
 /// * `psci_version` - the current PSCI version
 /// * `swiotlb` - Reserve a memory pool for DMA. Tuple of base address and size.
 /// * `bat_mmio_base_and_irq` - The battery base address and irq number
+/// * `i2c_battery_base_and_irq` - The same for the battery on an I2C controller
 /// * `vmwdt_cfg` - The virtual watchdog configuration, if the guest is offered one
 /// * `dump_device_tree_blob` - Option path to write DTB to
 /// * `vm_generator` - Callback to add additional nodes to DTB. create_vm uses Aarch64Vm::create_fdt
@@ -1114,6 +1148,7 @@ pub fn create_fdt(
     tpm_crb_enabled: bool,
     drm2kgsl_resv: Option<(u64, u64)>,
     bat_mmio_base_and_irq: Option<(u64, u32)>,
+    i2c_battery_base_and_irq: Option<(u64, u32)>,
     vmwdt_cfg: Option<VmWdtConfig>,
     simplefb_cfg: Option<SimplefbDtConfig>,
     dump_device_tree_blob: Option<PathBuf>,
@@ -1354,6 +1389,9 @@ pub fn create_fdt(
     }
     if let Some((bat_mmio_base, bat_irq)) = bat_mmio_base_and_irq {
         create_battery_node(&mut fdt, bat_mmio_base, bat_irq)?;
+    }
+    if let Some((base, irq)) = i2c_battery_base_and_irq {
+        create_i2c_battery_nodes(&mut fdt, base, irq)?;
     }
     if let Some(ref sfb_cfg) = simplefb_cfg {
         let has_resv = swiotlb.is_some() || sfb_cfg.addr >= crate::AARCH64_PHYS_MEM_START;

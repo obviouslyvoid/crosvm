@@ -16,6 +16,7 @@ pub mod cmos;
 #[cfg(target_arch = "x86_64")]
 mod debugcon;
 mod fw_cfg;
+pub mod i2c_battery;
 mod i8042;
 mod irq_event;
 pub mod irqchip;
@@ -72,6 +73,7 @@ pub use self::acpi::ACPIPMResource;
 pub use self::bat::BatteryError;
 pub use self::bat::GoldfishBattery;
 pub use self::bus::Bus;
+pub use self::i2c_battery::I2cBattery;
 pub use self::bus::BusAccessInfo;
 pub use self::bus::BusDevice;
 pub use self::bus::BusDeviceObj;

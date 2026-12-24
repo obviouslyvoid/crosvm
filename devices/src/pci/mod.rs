@@ -149,6 +149,7 @@ pub enum CrosvmDeviceId {
     PmReset = 26,
     MbiFrame = 27,
     TpmCrb = 28,
+    I2cBattery = 29,
 }
 
 impl TryFrom<u16> for CrosvmDeviceId {
@@ -182,6 +183,7 @@ impl TryFrom<u16> for CrosvmDeviceId {
             26 => Ok(CrosvmDeviceId::PmReset),
             27 => Ok(CrosvmDeviceId::MbiFrame),
             28 => Ok(CrosvmDeviceId::TpmCrb),
+            29 => Ok(CrosvmDeviceId::I2cBattery),
             _ => Err(base::Error::new(EINVAL)),
         }
     }

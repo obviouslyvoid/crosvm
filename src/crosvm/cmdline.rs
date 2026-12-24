@@ -1091,6 +1091,9 @@ pub struct RunCommand {
     /// Possible key values:
     ///     type=goldfish - type of battery emulation, defaults to
     ///     goldfish
+    ///     sbs=true - also present the battery as a Smart Battery on
+    ///     an I2C bus, for guests whose kernel has no goldfish
+    ///     battery driver (aarch64 only)
     #[merge(strategy = overwrite_option)]
     pub battery: Option<BatteryConfig>,
 

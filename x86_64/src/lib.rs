@@ -2118,6 +2118,7 @@ impl X8664arch {
                         irq_num,
                         None,
                         resources,
+                        None,
                         #[cfg(feature = "swap")]
                         swap_controller,
                     )

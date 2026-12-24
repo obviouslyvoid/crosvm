@@ -2167,6 +2167,7 @@ fn setup_vm_components(cfg: &Config) -> Result<VmComponents> {
             .ok_or_else(|| anyhow!("requested memory size too large"))?,
         swiotlb,
         tpm2_state_path: cfg.tpm2_state_path.clone(),
+        sbs_battery: cfg.battery_config.as_ref().is_some_and(|c| c.sbs),
         fw_cfg_enable,
         bootorder_fw_cfg_blob: Vec::new(),
         vcpu_count: cfg.vcpu_count.unwrap_or(1),

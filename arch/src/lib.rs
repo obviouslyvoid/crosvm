@@ -483,6 +483,9 @@ pub struct VmComponents {
     /// `hv_cfg.protection_type == ProtectionType::UnprotectedWithFirmware`.
     pub pvm_fw: Option<File>,
     pub rt_cpus: CpuSet,
+    /// Present the battery as a Smart Battery on an I2C bus too, for guests without a goldfish
+    /// battery driver.
+    pub sbs_battery: bool,
     pub simplefb: Option<SimplefbParams>,
     pub smbios: SmbiosOptions,
     #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]

@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::SystemTime;
@@ -153,6 +155,7 @@ pub struct GoldfishBattery {
     tube: Option<Tube>,
     create_power_monitor: Option<Box<dyn CreatePowerMonitorFn>>,
     create_powerd_client: Option<Box<dyn CreatePowerClientFn>>,
+    superseded: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -321,12 +324,15 @@ fn command_monitor(
 
                     match data.battery {
                         Some(battery_data) => {
+                            inject_irq |= bat_state.set_present(1);
                             inject_irq |= bat_state.set_capacity(battery_data.percent);
                             let battery_status = match battery_data.status {
                                 BatteryStatus::Unknown => BATTERY_STATUS_VAL_UNKNOWN,
                                 BatteryStatus::Charging => BATTERY_STATUS_VAL_CHARGING,
                                 BatteryStatus::Discharging => BATTERY_STATUS_VAL_DISCHARGING,
-                                BatteryStatus::NotCharging => BATTERY_STATUS_VAL_NOT_CHARGING,
+                                BatteryStatus::NotCharging | BatteryStatus::Full => {
+                                    BATTERY_STATUS_VAL_NOT_CHARGING
+                                }
                             };
                             inject_irq |= bat_state.set_status(battery_status);
                             inject_irq |= bat_state.set_voltage(battery_data.voltage);
@@ -416,7 +422,14 @@ impl GoldfishBattery {
             tube: Some(tube),
             create_power_monitor,
             create_powerd_client,
+            superseded: None,
         })
+    }
+
+    /// Reports "no battery" once `superseded` is set: the guest then uses the VM's I2C battery
+    /// (`crate::i2c_battery`), and one with drivers for both would otherwise show two.
+    pub fn set_superseded_by(&mut self, superseded: Arc<AtomicBool>) {
+        self.superseded = Some(superseded);
     }
 
     /// return the descriptors used by this device
@@ -485,7 +498,9 @@ impl GoldfishBattery {
                             BatteryStatus::Unknown => BATTERY_STATUS_VAL_UNKNOWN,
                             BatteryStatus::Charging => BATTERY_STATUS_VAL_CHARGING,
                             BatteryStatus::Discharging => BATTERY_STATUS_VAL_DISCHARGING,
-                            BatteryStatus::NotCharging => BATTERY_STATUS_VAL_NOT_CHARGING,
+                            BatteryStatus::NotCharging | BatteryStatus::Full => {
+                                BATTERY_STATUS_VAL_NOT_CHARGING
+                            }
                         };
                         bat_state.set_status(battery_status);
                         bat_state.set_voltage(battery_data.voltage);
@@ -574,7 +589,10 @@ impl BusDevice for GoldfishBattery {
                 }
             }
             BATTERY_HEALTH => self.state.lock().health,
-            BATTERY_PRESENT => self.state.lock().present,
+            BATTERY_PRESENT => match &self.superseded {
+                Some(superseded) if superseded.load(Ordering::Relaxed) => 0,
+                _ => self.state.lock().present,
+            },
             BATTERY_CAPACITY => {
                 let max_capacity = match self.state.lock().bat_config {
                     BatConfig::Real => 100,
@@ -746,6 +764,8 @@ mod tests {
                     charge_full: 0,
                     charge_full_design: 0,
                     voltage_design: 0,
+                    temperature: None,
+                    cycle_count: 0,
                 }),
             })
         }
