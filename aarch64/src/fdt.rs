@@ -1078,7 +1078,7 @@ fn add_symbols_entry(fdt: &mut Fdt, symbol: &str, path: &str) -> Result<()> {
 /// * `psci_version` - the current PSCI version
 /// * `swiotlb` - Reserve a memory pool for DMA. Tuple of base address and size.
 /// * `bat_mmio_base_and_irq` - The battery base address and irq number
-/// * `vmwdt_cfg` - The virtual watchdog configuration
+/// * `vmwdt_cfg` - The virtual watchdog configuration, if the guest is offered one
 /// * `dump_device_tree_blob` - Option path to write DTB to
 /// * `vm_generator` - Callback to add additional nodes to DTB. create_vm uses Aarch64Vm::create_fdt
 pub fn create_fdt(
@@ -1114,7 +1114,7 @@ pub fn create_fdt(
     tpm_crb_enabled: bool,
     drm2kgsl_resv: Option<(u64, u64)>,
     bat_mmio_base_and_irq: Option<(u64, u32)>,
-    vmwdt_cfg: VmWdtConfig,
+    vmwdt_cfg: Option<VmWdtConfig>,
     simplefb_cfg: Option<SimplefbDtConfig>,
     dump_device_tree_blob: Option<PathBuf>,
     vm_generator: &impl Fn(&mut Fdt, &BTreeMap<&str, u32>) -> cros_fdt::Result<()>,
@@ -1362,7 +1362,9 @@ pub fn create_fdt(
     if let Some(ref pflash_cfg) = pflash_cfg {
         create_pflash_node(&mut fdt, pflash_cfg)?;
     }
-    create_vmwdt_node(&mut fdt, vmwdt_cfg, num_cpus)?;
+    if let Some(vmwdt_cfg) = vmwdt_cfg {
+        create_vmwdt_node(&mut fdt, vmwdt_cfg, num_cpus)?;
+    }
     if is_kvm {
         create_kvm_cpufreq_node(&mut fdt)?;
     }

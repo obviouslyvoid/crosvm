@@ -2063,12 +2063,17 @@ impl arch::LinuxArch for AArch64 {
             );
         }
 
-        let vmwdt_cfg = fdt::VmWdtConfig {
-            base: AARCH64_VMWDT_ADDR,
-            size: AARCH64_VMWDT_SIZE,
-            clock_hz: VMWDT_DEFAULT_CLOCK_HZ,
-            timeout_sec: VMWDT_DEFAULT_TIMEOUT_SEC,
-        };
+        // Not offered on KVM. The node calls the interrupt a PPI, but its number is that of an SPI
+        // (KVM has no irqfd for a PPI), so Linux only reports a failed probe on every boot. With
+        // an interrupt it accepts, the detector would reset a guest whose vCPU the phone does not
+        // schedule for a few seconds.
+        let vmwdt_cfg =
+            (!matches!(vm.hypervisor_kind(), HypervisorKind::Kvm)).then_some(fdt::VmWdtConfig {
+                base: AARCH64_VMWDT_ADDR,
+                size: AARCH64_VMWDT_SIZE,
+                clock_hz: VMWDT_DEFAULT_CLOCK_HZ,
+                timeout_sec: VMWDT_DEFAULT_TIMEOUT_SEC,
+            });
 
         // GPU pre-alloc pool: a first-class GpuPool guest_mem region (swiotlb-style: appended
         // after RAM in guest_memory_layout, SHARE-blessed + hugepage-prepared by GunyahVm::new
