@@ -2289,9 +2289,13 @@ impl arch::LinuxArch for AArch64 {
             None
         };
 
-        // GenieZone's GICv2m MSI frame: only when there is an MBI doorbell and the hypervisor
-        // is GZVM (Gunyah keeps msi-parent on the GIC node and its existing mbi-ranges path).
-        let gicv2m = mbi.is_some() && matches!(vm.hypervisor_kind(), HypervisorKind::Geniezone);
+        // The GICv2m MSI frame: only when there is an MBI doorbell and the hypervisor is GZVM or
+        // KVM (Gunyah keeps msi-parent on the GIC node and its existing mbi-ranges path).
+        let gicv2m = mbi.is_some()
+            && matches!(
+                vm.hypervisor_kind(),
+                HypervisorKind::Geniezone | HypervisorKind::Kvm
+            );
 
         // The tree has a smaller slot in a pseudo-unprotected VM: it shares a 2 MiB lent region
         // with the shim instead of sitting in 2 MiB of its own at the top of RAM.

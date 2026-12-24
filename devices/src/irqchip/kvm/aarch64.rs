@@ -7,12 +7,16 @@ use std::sync::Arc;
 use anyhow::Context;
 use base::errno_result;
 use base::ioctl_with_ref;
+use base::warn;
+use base::Error;
+use base::Event;
 use base::Result;
 use base::SafeDescriptor;
 use hypervisor::kvm::KvmVcpu;
 use hypervisor::kvm::KvmVm;
 use hypervisor::DeviceKind;
 use hypervisor::IrqRoute;
+use hypervisor::IrqSource;
 use hypervisor::Vm;
 use kvm_sys::*;
 use snapshot::AnySnapshot;
@@ -32,6 +36,34 @@ fn kvm_default_irq_routing_table() -> Vec<IrqRoute> {
     routes
 }
 
+/// Message-based interrupts (`--mbi-spis`): the SPIs behind the guest's GICv2m frame.
+///
+/// There is no ITS, so an MSI message is a write of an INTID to the frame's doorbell, and KVM can
+/// deliver it as an edge on that SPI: the vector's own GSI is routed to the SPI's pin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Mbi {
+    base_spi: u32,
+    count: u32,
+    doorbell: u64,
+}
+
+impl Mbi {
+    /// The route that raises the SPI an MSI message names, or `None` if it names none of them.
+    fn route(&self, route: &IrqRoute) -> Option<IrqRoute> {
+        let IrqSource::Msi { address, data } = route.source else {
+            return Some(*route);
+        };
+        let spi = data.checked_sub(32)?;
+        if address != self.doorbell || !(self.base_spi..self.base_spi + self.count).contains(&spi) {
+            return None;
+        }
+        Some(IrqRoute {
+            gsi: route.gsi,
+            source: IrqRoute::gic_irq_route(spi).source,
+        })
+    }
+}
+
 /// IrqChip implementation where the entire IrqChip is emulated by KVM.
 ///
 /// This implementation will use the KVM API to create and configure the in-kernel irqchip.
@@ -41,6 +73,7 @@ pub struct KvmKernelIrqChip {
     vgic: SafeDescriptor,
     device_kind: DeviceKind,
     pub(super) routes: Arc<Mutex<Vec<IrqRoute>>>,
+    mbi: Arc<Mutex<Option<Mbi>>>,
 }
 
 // These constants indicate the address space used by the ARM vGIC.
@@ -53,11 +86,13 @@ const AARCH64_GIC_DIST_BASE: u64 = 0x40000000 - AARCH64_GIC_DIST_SIZE;
 const AARCH64_GIC_CPUI_BASE: u64 = AARCH64_GIC_DIST_BASE - AARCH64_GIC_CPUI_SIZE;
 const AARCH64_GIC_REDIST_SIZE: u64 = 0x20000;
 
-// This is the minimum number of SPI interrupts aligned to 32 + 32 for the
-// PPI (16) and GSI (16).
-pub const AARCH64_GIC_NR_IRQS: u32 = 64;
-// Number of SPIs (32), which is the NR_IRQS (64) minus the number of PPIs (16) and GSIs (16)
+// Number of SPIs the board wires itself.
 pub const AARCH64_GIC_NR_SPIS: u32 = 32;
+// Number of SPIs after those that `--mbi-spis` can use. The size of the vGIC is set when it is
+// created, before the board says how many it wants, so there is always room for them.
+const AARCH64_GIC_NR_MBI_SPIS: u32 = 64;
+// The SPIs plus the SGIs (16) and PPIs (16). KVM takes a multiple of 32.
+pub const AARCH64_GIC_NR_IRQS: u32 = 32 + AARCH64_GIC_NR_SPIS + AARCH64_GIC_NR_MBI_SPIS;
 
 impl KvmKernelIrqChip {
     /// Construct a new KvmKernelIrqchip.
@@ -141,6 +176,7 @@ impl KvmKernelIrqChip {
             vgic,
             device_kind,
             routes: Arc::new(Mutex::new(kvm_default_irq_routing_table())),
+            mbi: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -152,7 +188,23 @@ impl KvmKernelIrqChip {
             vgic: self.vgic.try_clone()?,
             device_kind: self.device_kind,
             routes: self.routes.clone(),
+            mbi: self.mbi.clone(),
         })
+    }
+
+    /// The route to give KVM for `route`, or `None` for an MSI message nothing can deliver.
+    pub(super) fn arch_route(&self, route: IrqRoute) -> Option<IrqRoute> {
+        let Some(mbi) = *self.mbi.lock() else {
+            return Some(route);
+        };
+        let routed = mbi.route(&route);
+        if routed.is_none() {
+            warn!(
+                "MBI: gsi {} message {:?} is not an MBI SPI, dropped",
+                route.gsi, route.source
+            );
+        }
+        routed
     }
 }
 
@@ -171,6 +223,32 @@ impl IrqChipAArch64 for KvmKernelIrqChip {
 
     fn get_vgic_version(&self) -> DeviceKind {
         self.device_kind
+    }
+
+    /// Route each SPI and give it an edge line, for a guest that writes the frame's doorbell.
+    fn enable_mbi(&mut self, base_spi: u32, count: u32, doorbell: u64) -> Result<Vec<Event>> {
+        if base_spi != AARCH64_GIC_NR_SPIS || count > AARCH64_GIC_NR_MBI_SPIS {
+            return Err(Error::new(libc::EINVAL));
+        }
+        let spis = base_spi..base_spi + count;
+        {
+            let mut routes = self.routes.lock();
+            routes.retain(|r| !spis.contains(&r.gsi));
+            routes.extend(spis.clone().map(IrqRoute::gic_irq_route));
+            self.vm.set_gsi_routing(&routes)?;
+        }
+        let mut events = Vec::new();
+        for spi in spis {
+            let event = Event::new()?;
+            self.vm.register_irqfd(spi, &event, None)?;
+            events.push(event);
+        }
+        *self.mbi.lock() = Some(Mbi {
+            base_spi,
+            count,
+            doorbell,
+        });
+        Ok(events)
     }
 
     fn snapshot(&self, _cpus_num: usize) -> anyhow::Result<AnySnapshot> {
@@ -214,5 +292,51 @@ impl IrqChipAArch64 for KvmKernelIrqChip {
             return errno_result();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MBI: Mbi = Mbi {
+        base_spi: 32,
+        count: 64,
+        doorbell: 0x7040,
+    };
+
+    fn msi(address: u64, data: u32) -> IrqRoute {
+        IrqRoute {
+            gsi: 200,
+            source: IrqSource::Msi { address, data },
+        }
+    }
+
+    #[test]
+    fn an_msi_message_raises_the_spi_it_names() {
+        // INTID 64 is SPI 32, the first of the frame's.
+        for (data, spi) in [(64, 32), (127, 95)] {
+            let route = MBI.route(&msi(0x7040, data)).unwrap();
+            assert_eq!(route.gsi, 200);
+            assert_eq!(route.source, IrqRoute::gic_irq_route(spi).source);
+        }
+    }
+
+    #[test]
+    fn a_message_for_something_else_is_dropped() {
+        for route in [
+            msi(0x7040, 63),
+            msi(0x7040, 128),
+            msi(0x7040, 0),
+            msi(0x8040, 64),
+        ] {
+            assert!(MBI.route(&route).is_none());
+        }
+    }
+
+    #[test]
+    fn a_wired_line_keeps_its_route() {
+        let line = IrqRoute::gic_irq_route(5);
+        assert_eq!(MBI.route(&line).unwrap().source, line.source);
     }
 }

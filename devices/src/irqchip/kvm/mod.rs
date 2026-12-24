@@ -96,7 +96,11 @@ impl IrqChip for KvmKernelIrqChip {
         let mut routes = self.routes.lock();
         routes.retain(|r| r.gsi != route.gsi);
 
-        routes.push(route);
+        #[cfg(target_arch = "aarch64")]
+        let route = self.arch_route(route);
+        #[cfg(not(target_arch = "aarch64"))]
+        let route = Some(route);
+        routes.extend(route);
 
         self.vm.set_gsi_routing(&routes)
     }

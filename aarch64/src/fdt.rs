@@ -437,7 +437,7 @@ fn create_gic_node(
         intc_node.set_prop("mbi-ranges", &[base_intid, count])?;
         intc_node.set_prop("mbi-alias", frame)?;
 
-        // GenieZone: GZVM's distributor does not advertise GICD_TYPER.MBIS, so Linux's GICv3
+        // GenieZone and KVM: their distributor does not advertise GICD_TYPER.MBIS, so Linux's GICv3
         // MBI driver declines the mbi-ranges above.  A GICv2m frame is the binding Linux does
         // accept on the !gic_dist_supports_lpis() path (and qemu-gzvm exposes exactly this
         // node under GZVM).  The frame is crosvm's MbiFrame: reg is the frame base and the
@@ -1574,7 +1574,7 @@ mod tests {
     }
 
     #[test]
-    fn gic_v2m_frame_for_geniezone() {
+    fn gic_v2m_frame_for_geniezone_and_kvm() {
         let mut fdt = Fdt::new(&[]);
         let msi_parent =
             create_gic_node(&mut fdt, true, 4, Some((64, 64, 0x7000)), true).unwrap();
