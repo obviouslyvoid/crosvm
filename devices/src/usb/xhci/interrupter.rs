@@ -62,6 +62,12 @@ pub enum Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
+/// How long the guest may leave an interrupt unanswered, with events waiting, before it is raised
+/// again. Nothing else would: while Event Handler Busy is set no new event raises one, so a single
+/// interrupt lost on its way to the guest would stop the controller for good. An interrupt too
+/// many costs the guest one look at the event ring.
+const REDELIVERY_INTERVAL: Duration = Duration::from_millis(50);
+
 /// Event rings indexed by the Transfer TRB's Interrupter Target.
 #[derive(Clone)]
 pub struct Interrupters(pub Arc<Vec<Arc<Mutex<Interrupter>>>>);
@@ -98,6 +104,8 @@ pub struct Interrupter {
     /// True while `moderation_timer` is armed for the end of the current window, so the many
     /// events that a busy endpoint posts inside one window cost one timer arm, not one each.
     moderation_timer_armed: bool,
+    /// True while `moderation_timer` is armed to check that the guest answered an interrupt.
+    redelivery_timer_armed: bool,
     event_ring: EventRing,
     last_interrupt_time: Instant,
     clock: Clock,
@@ -141,6 +149,7 @@ impl Interrupter {
             moderation_counter: 0,     // xhci specs leave this as undefined
             moderation_timer,
             moderation_timer_armed: false,
+            redelivery_timer_armed: false,
             event_ring: EventRing::new(mem),
             last_interrupt_time: clock.now(),
             clock,
@@ -165,6 +174,7 @@ impl Interrupter {
             .clear()
             .map_err(Error::ClearModerationTimer)?;
         self.moderation_timer_armed = false;
+        self.redelivery_timer_armed = false;
         self.event_handler_busy = false;
         self.enabled = false;
         self.moderation_interval = 4000;
@@ -174,13 +184,36 @@ impl Interrupter {
         Ok(())
     }
 
-    /// The moderation window has ended: deliver whatever the window held back.
+    /// The moderation window has ended: deliver whatever the window held back. Or an interrupt has
+    /// been out for a while: raise it again if the guest has not answered it.
     pub fn on_moderation_timer(&mut self) -> Result<()> {
         self.moderation_timer
             .mark_waited()
             .map_err(Error::WaitModerationTimer)?;
         self.moderation_timer_armed = false;
-        self.interrupt_if_needed()
+        self.redelivery_timer_armed = false;
+        self.interrupt_if_needed()?;
+        if !self.enabled || !self.event_handler_busy || self.event_ring.is_empty() {
+            return Ok(());
+        }
+        let elapsed = self.last_interrupt_time.elapsed();
+        if elapsed >= REDELIVERY_INTERVAL {
+            debug!("xhci: the guest has not answered an interrupt, raising it again");
+            return self.interrupt();
+        }
+        self.arm_redelivery(REDELIVERY_INTERVAL - elapsed)
+    }
+
+    /// Check on the guest after `delay`, unless the timer is due already.
+    fn arm_redelivery(&mut self, delay: Duration) -> Result<()> {
+        if self.moderation_timer_armed || self.redelivery_timer_armed {
+            return Ok(());
+        }
+        self.moderation_timer
+            .reset_oneshot(delay)
+            .map_err(Error::ArmModerationTimer)?;
+        self.redelivery_timer_armed = true;
+        Ok(())
     }
 
     /// Only legacy line interrupts need reassertion after the irqchip's EOI.
@@ -326,6 +359,7 @@ impl Interrupter {
         self.erdp.set_bits(ERDP_EVENT_HANDLER_BUSY);
         self.moderation_counter = self.moderation_interval;
         self.last_interrupt_time = self.clock.now();
+        self.arm_redelivery(REDELIVERY_INTERVAL)?;
         if let Some(msix) = &self.msix {
             let mut msix = msix.lock();
             if msix.enabled() {
@@ -541,6 +575,59 @@ mod tests {
         thread::sleep(Duration::from_millis(12));
         intr.on_moderation_timer().unwrap();
         assert!(signaled(&irq));
+    }
+
+    #[test]
+    fn an_interrupt_the_guest_never_answers_is_raised_again() {
+        let (mut intr, irq) = interrupter();
+        intr.send_port_status_change_trb(1).unwrap();
+        assert!(signaled(&irq));
+
+        // The interrupt is lost on its way. Event Handler Busy holds back every later event.
+        intr.send_port_status_change_trb(2).unwrap();
+        let quiet = |irq: &Event| {
+            !matches!(
+                irq.wait_timeout(Duration::from_millis(5)).unwrap(),
+                EventWaitResult::Signaled
+            )
+        };
+        assert!(quiet(&irq));
+        assert!(intr.redelivery_timer_armed);
+        for _ in 0..2 {
+            thread::sleep(REDELIVERY_INTERVAL);
+            intr.on_moderation_timer().unwrap();
+            assert!(signaled(&irq), "raised again");
+            assert!(intr.redelivery_timer_armed, "until the guest answers");
+        }
+
+        // The guest answers: the timer fires once more, finds nothing to do and stays off.
+        intr.set_event_ring_dequeue_pointer(GuestAddress(SEGMENT_BASE + 2 * TRB_SIZE), false)
+            .unwrap();
+        intr.on_moderation_timer().unwrap();
+        assert!(quiet(&irq));
+        assert!(!intr.redelivery_timer_armed);
+    }
+
+    #[test]
+    fn a_guest_that_answers_late_is_not_interrupted_early() {
+        let (mut intr, irq) = interrupter();
+        intr.send_port_status_change_trb(1).unwrap();
+        assert!(signaled(&irq));
+        intr.set_event_ring_dequeue_pointer(GuestAddress(SEGMENT_BASE + TRB_SIZE), false)
+            .unwrap();
+        thread::sleep(Duration::from_millis(30));
+        intr.send_port_status_change_trb(2).unwrap();
+        assert!(signaled(&irq));
+        // The timer armed by the first interrupt fires while the second is only 20 ms old.
+        intr.on_moderation_timer().unwrap();
+        assert!(
+            !matches!(
+                irq.wait_timeout(Duration::from_millis(5)).unwrap(),
+                EventWaitResult::Signaled
+            ),
+            "the second interrupt has its own 50 ms"
+        );
+        assert!(intr.redelivery_timer_armed);
     }
 
     #[test]
