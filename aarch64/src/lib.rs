@@ -1549,6 +1549,15 @@ impl arch::LinuxArch for AArch64 {
             system_allocator.set_pci_boot_framebuffer(fb_gpa, fb_size);
         }
 
+        // These are wired to fixed lines. MSI vectors take their GSIs from the same allocator, and
+        // enough of them reach the top of the SPIs: routing a vector then takes the line away from
+        // the power button, whose presses the guest no longer sees.
+        for irq in [AARCH64_GPIO_IRQ, AARCH64_VMWDT_IRQ] {
+            if !system_allocator.reserve_irq(irq) {
+                return Err(Error::AllocateIrq);
+            }
+        }
+
         let (pci, pci_irqs, mut pid_debug_label_map, _amls, _gpe_scope_amls) =
             arch::generate_pci_root(
                 pci_devices,
