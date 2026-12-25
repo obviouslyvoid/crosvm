@@ -17,6 +17,7 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
+use base::debug;
 use base::error;
 use base::info;
 use base::warn;
@@ -178,7 +179,7 @@ impl Shared {
         };
         let mut lost = radio.is_none();
         for request in requests {
-            info!("usb wifi: guest request {request:?}");
+            debug!("usb wifi: guest request {request:?}");
             if let Some(radio) = &radio {
                 if let Err(e) = send(radio, &request) {
                     warn!("usb wifi: cannot reach the radio: {e}");

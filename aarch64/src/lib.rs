@@ -1601,7 +1601,7 @@ impl arch::LinuxArch for AArch64 {
                                             "CROSVM_GPU_BAR_HOST_VA",
                                             bar_hva.to_string(),
                                         );
-                                        base::warn!(
+                                        base::info!(
                                             "PKVM-STATIC-BAR: mapped virtio-gpu PCI BAR gpa={:#x} size={:#x} hva={:#x}",
                                             bar_gpa,
                                             bar_size,

@@ -1419,7 +1419,7 @@ impl ExynosDevice {
         }
         cursor_planes.sort_by_key(|(rank, _)| *rank);
         let cursor_planes: Vec<Plane> = cursor_planes.into_iter().map(|(_, p)| p).collect();
-        base::info!(
+        base::debug!(
             "kms-exynos: pointer plane candidates {:?}",
             cursor_planes.iter().map(|p| p.id).collect::<Vec<_>>()
         );
@@ -1994,7 +1994,7 @@ impl ExynosDevice {
             let _ = std::fs::write("/sys/class/sec/tsp/enabled", "2,1\n");
         }
         if self.frames == 1 || self.frames % 300 == 0 {
-            base::info!("kms-exynos: dumb-FB frame #{}", self.frames);
+            base::debug!("kms-exynos: dumb-FB frame #{}", self.frames);
         }
         Ok(())
     }

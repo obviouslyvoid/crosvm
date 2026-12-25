@@ -203,7 +203,6 @@ pub struct EvdevEventSource<T> {
     scales: BTreeMap<u16, AxisScale>,
     grab: bool,
     direct_touch: bool,
-    diagnostic_start: Option<std::time::Instant>,
     keepalive: bool,
     slot: i32,
     contacts: std::collections::BTreeSet<i32>,
@@ -228,8 +227,6 @@ where
             scales,
             grab,
             direct_touch,
-            diagnostic_start: (std::env::var_os("CROSVM_TOUCH_TRACE").is_some())
-                .then(std::time::Instant::now),
             keepalive: std::env::var_os("CROSVM_TOUCH_KEEPALIVE").is_some(),
             slot: 0,
             contacts: Default::default(),
@@ -354,10 +351,6 @@ where
                 if let Some(scale) = self.scales.get(&u16::from(event.code)) {
                     event.value = scale.position(i32::from(event.value)).into();
                 }
-            }
-            if let Some(start) = self.diagnostic_start {
-                eprintln!("KMS_TOUCH,{},{},{},{}", start.elapsed().as_micros(),
-                    u16::from(event.type_), u16::from(event.code), i32::from(event.value));
             }
             return Some(event);
         }
