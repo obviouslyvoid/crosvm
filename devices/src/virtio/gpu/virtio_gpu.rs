@@ -43,6 +43,7 @@ use rutabaga_gfx::RutabagaHandle;
 use rutabaga_gfx::RutabagaIntoRawDescriptor;
 use rutabaga_gfx::RutabagaIovec;
 use rutabaga_gfx::Transfer3D;
+use rutabaga_gfx::RUTABAGA_CAPSET_VENUS;
 use rutabaga_gfx::RUTABAGA_HANDLE_TYPE_MEM_DMABUF;
 use rutabaga_gfx::RUTABAGA_HANDLE_TYPE_MEM_OPAQUE_FD;
 use rutabaga_gfx::RUTABAGA_MAP_ACCESS_MASK;
@@ -1496,6 +1497,7 @@ pub struct VirtioGpu {
     // Display-only udmabuf driver for zero-copy 2D scanout into exynos-drm (/dev/dri/card1).
     // Strictly gated on display.is_exynos_kms() and NEVER passed to virglrenderer/sgpu.
     scanout_udmabuf_driver: Option<UdmabufDriver>,
+    hide_venus: bool,
     snapshot_scratch_directory: Option<PathBuf>,
     deferred_snapshot_load: Option<VirtioGpuSnapshot>,
     /// Completion fence of the most recent zero-copy flip (see `take_pending_flip_fence`).
@@ -1660,6 +1662,7 @@ impl VirtioGpu {
             fixed_blob_mapping,
             udmabuf_driver,
             scanout_udmabuf_driver,
+            hide_venus: false,
             deferred_snapshot_load: None,
             pending_flip_fence: None,
             boot_linear_fb: None,
@@ -2290,7 +2293,9 @@ impl VirtioGpu {
 
     /// Gets rutabaga's capset information associated with `index`.
     pub fn get_capset_info(&self, index: u32) -> VirtioGpuResult {
-        if let Ok((capset_id, version, size)) = self.rutabaga.get_capset_info(index) {
+        let info = self.rutabaga.get_capset_info(index);
+        let hidden = |id| self.hide_venus && id == RUTABAGA_CAPSET_VENUS;
+        if let Some((capset_id, version, size)) = info.ok().filter(|info| !hidden(info.0)) {
             info!(
                 "GPU GET_CAPSET_INFO index={} id={} version={} size={}",
                 index, capset_id, version, size
@@ -2315,8 +2320,16 @@ impl VirtioGpu {
         }
     }
 
+    /// Whether the guest is to find no venus: its driver cannot map the memory that venus needs.
+    pub fn hide_venus(&mut self, hide: bool) {
+        self.hide_venus = hide;
+    }
+
     /// Gets a capset from rutabaga.
     pub fn get_capset(&self, capset_id: u32, version: u32) -> VirtioGpuResult {
+        if self.hide_venus && capset_id == RUTABAGA_CAPSET_VENUS {
+            return Err(ErrUnspec);
+        }
         let capset = self.rutabaga.get_capset(capset_id, version)?;
         info!(
             "GPU GET_CAPSET id={} version={} payload_len={}",
@@ -3261,12 +3274,12 @@ impl VirtioGpu {
             fb.staging[off..total].fill(0);
         }
 
-        // Fast FNV-1a dirty check (step by 16 bytes for speed on 1080p+ frames).
+        // FNV-1a dirty check, eight bytes at a time for speed on 1080p+ frames. It has to cover
+        // every pixel: what it skips stays stale on the screen until something else changes.
         let mut hash: u64 = 0xcbf29ce484222325;
-        for chunk in fb.staging.chunks(16) {
+        for chunk in fb.staging.chunks(8) {
             let mut word = [0u8; 8];
-            let n = chunk.len().min(8);
-            word[..n].copy_from_slice(&chunk[..n]);
+            word[..chunk.len()].copy_from_slice(chunk);
             hash ^= u64::from_le_bytes(word);
             hash = hash.wrapping_mul(0x100000001b3);
         }
