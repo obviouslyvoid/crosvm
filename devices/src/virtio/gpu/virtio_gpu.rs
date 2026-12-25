@@ -74,6 +74,10 @@ use super::protocol::VirtioGpuResult;
 use super::protocol::VIRTIO_GPU_BLOB_FLAG_CREATE_GUEST_HANDLE;
 use super::protocol::VIRTIO_GPU_BLOB_MEM_HOST3D;
 use super::protocol::VIRTIO_GPU_BLOB_MEM_HOST3D_GUEST;
+use super::protocol::VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM;
+use super::protocol::VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM;
+use super::protocol::VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM;
+use super::protocol::VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM;
 use super::protocol::VIRTIO_GPU_MAP_INFO_POOL;
 use super::VirtioScanoutBlobData;
 use crate::virtio::gpu::edid::DisplayInfo;
@@ -99,6 +103,12 @@ const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 // CPU copy, so the gate only ever costs the accelerated path on a buffer too small to be a scanout.
 const POOL_SCANOUT_DMABUF_MIN_SIZE: u64 = 512 * 1024;
 
+// virgl's numbers for the sRGB variants, which virtio-gpu itself does not name.
+const VIRGL_FORMAT_B8G8R8A8_SRGB: u32 = 100;
+const VIRGL_FORMAT_B8G8R8X8_SRGB: u32 = 101;
+const VIRGL_FORMAT_R8G8B8A8_SRGB: u32 = 104;
+const VIRGL_FORMAT_R8G8B8X8_SRGB: u32 = 230;
+
 /// A single-plane 8888 RGB layout is the one case where a LINEAR modifier can be trusted
 /// without a 3D query: stride and offset fully describe it, so the display backend can blit
 /// it directly instead of falling back to a CPU copy.
@@ -112,6 +122,26 @@ fn is_single_plane_8888_rgb(format: u32) -> bool {
             // Also single-plane RGB, 8 bytes a pixel; the display's blit converts it.
             | DRM_FORMAT_ABGR16161616F
     )
+}
+
+/// The byte order `transfer_read` returns a resource in that the guest created with `format`.
+///
+/// It is the order of the guest's format, whatever the renderer stores: virglrenderer keeps BGRA
+/// textures as RGBA on GLES and exchanges red and blue again on every readback. Its query describes
+/// the storage instead, which is what an import of the exported dmabuf needs. `None` for formats
+/// not listed here, and for blobs, which have none.
+fn transfer_read_fourcc(format: u32) -> Option<u32> {
+    match format {
+        VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM
+        | VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM
+        | VIRGL_FORMAT_B8G8R8A8_SRGB
+        | VIRGL_FORMAT_B8G8R8X8_SRGB => Some(DRM_FORMAT_XRGB8888),
+        VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM
+        | VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM
+        | VIRGL_FORMAT_R8G8B8A8_SRGB
+        | VIRGL_FORMAT_R8G8B8X8_SRGB => Some(DRM_FORMAT_XBGR8888),
+        _ => None,
+    }
 }
 
 /// Falling back to the CPU copy path costs a full-frame copy on every present, and every way
@@ -1047,13 +1077,16 @@ impl VirtioGpuScanout {
         // Import failed, fall back to a copy.
         strace!("flush.transfer_read.branch res={}", resource.resource_id);
         note_flush_route("transfer_read: rutabaga readback into the framebuffer");
-        // transfer_read returns the resource's own format. Prefer the renderer's Resource3DInfo,
-        // because SET_SCANOUT_BLOB describes the scanout view while the resource creation format
-        // is what selected gfxstream's readColorBuffer output layout.
-        let transfer_fourcc = rutabaga
-            .query(resource.resource_id)
-            .ok()
-            .map(|query| query.drm_fourcc)
+        // transfer_read returns the resource's own format, so ask what the guest created. The
+        // renderer's Resource3DInfo comes second: it may describe the storage, whose red and blue
+        // are the other way round. SET_SCANOUT_BLOB is last, as it describes the scanout view.
+        let transfer_fourcc = transfer_read_fourcc(resource.format)
+            .or_else(|| {
+                rutabaga
+                    .query(resource.resource_id)
+                    .ok()
+                    .map(|query| query.drm_fourcc)
+            })
             .or_else(|| resource.scanout_data.map(|data| data.drm_format.0))
             .unwrap_or(DRM_FORMAT_XRGB8888);
         let mut display = display.borrow_mut();
@@ -3525,5 +3558,24 @@ impl VirtioGpu {
         }
 
         self.rutabaga.resume().context("failed to resume rutabaga")
+    }
+}
+
+#[cfg(test)]
+mod transfer_read_tests {
+    use super::*;
+
+    #[test]
+    fn readback_keeps_the_byte_order_of_the_guests_format() {
+        // B8G8R8{A,X}8: blue first in memory, also where the renderer stores red first.
+        for format in [1, 2, 100, 101] {
+            assert_eq!(transfer_read_fourcc(format), Some(DRM_FORMAT_XRGB8888));
+        }
+        // R8G8B8{A,X}8: red first.
+        for format in [67, 134, 104, 230] {
+            assert_eq!(transfer_read_fourcc(format), Some(DRM_FORMAT_XBGR8888));
+        }
+        // A blob has no format: the renderer or the scanout has to tell.
+        assert_eq!(transfer_read_fourcc(0), None);
     }
 }
